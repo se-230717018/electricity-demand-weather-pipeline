@@ -68,7 +68,7 @@ def run_load(db_path=DB_PATH, raw_dir=RAW_DIR):
     if not files:
         raise SystemExit(f"No raw files in {raw_dir}. Run python src/ingest.py first.")
 
-    con = connect(db_path)
+    con = connect(db_path, create=True)  # the only step allowed to create the database
     try:
         before = table_counts(con)
         try:

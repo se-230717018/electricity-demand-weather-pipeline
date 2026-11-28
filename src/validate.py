@@ -4,15 +4,35 @@ Checks the cleaned layer and prints one line per check: PASS, WARN or STOP.
 Exits with status 1 if any STOP check fails; WARNs are printed every run but
 do not stop the pipeline. Run from the repository root after clean.py:
 
-    python src/validate.py              # checks data/grid.db
-    python src/validate.py <db_path>    # checks another copy (used by validate_selftest.py)
+    python src/validate.py                                  # checks data/grid.db, run time = now
+    python src/validate.py --run-time 2026-11-20T08:10Z     # the pipeline's clock (run_pipeline.py passes it)
+    python src/validate.py <db_path>                        # checks another copy (used by validate_selftest.py)
+
+M5: freshness is measured from the run time, not from the newest row; a volume check compares the rows
+delivered by the newest retrieval with earlier runs (history kept in data/pipeline_log.db).
 """
 
+import argparse
+import sqlite3
+import statistics
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import clean_config as cfg
-from db import DB_PATH, connect
+from db import DB_PATH, ROOT, connect
+
+LOG_DB = ROOT / "data" / "pipeline_log.db"
+
+# Thresholds (M5). Each value and its reason; see docs/pipeline.md.
+DEMAND_FRESH_HOURS = 24     # EIA publishes actual demand within a few hours; a day without it means the feed stopped
+WEATHER_FRESH_HOURS = 72    # ingest asks Open-Meteo only up to the day before the run time, so 24-48 h is normal
+ENTITY_LAG_HOURS = 6        # one region (or location) this far behind the newest one has gone quiet on its own
+DF_RECENT_DAYS = (7, 2)     # DF-vs-D compared only from 7 to 2 days before the run time: older gaps are known (M3)
+KNOWN_FORECAST_MISMATCH = 1 # CISO 2025-07-31T21Z, documented in M3/M4; WARN only if a new one appears
+VOLUME_HISTORY_RUNS = 48    # compare with the median of the last 48 recorded runs (about two days)
+VOLUME_FACTOR = 10          # ten times the usual volume is a WARN, as is zero
+TIME_FMT = "%Y-%m-%dT%H:%MZ"
 
 # Flags whose cleaned value must be NULL (untrusted). Same lists as sql/clean_schema.sql.
 DEMAND_NULL_FLAGS = ("missing_not_reported", "invalid_nonpositive", "invalid_dropout", "stuck_value")
@@ -36,11 +56,6 @@ SQL = {
         JOIN region r ON r.region_key = d.region_key
         JOIN series_type s ON s.type_key = d.type_key
         GROUP BY 1 ORDER BY 1""",
-    "latest_demand": """
-        SELECT r.respondent, MAX(d.period_utc)
-        FROM demand_clean d JOIN region r ON r.region_key = d.region_key
-        WHERE d.value_mwh IS NOT NULL
-        GROUP BY r.respondent ORDER BY 1""",
     "latest_weather": """
         SELECT l.location_code, MAX(w.observed_at)
         FROM weather_clean w JOIN location l ON l.location_key = w.location_key
@@ -54,6 +69,26 @@ SQL = {
         JOIN map_series_type m ON m.type_key = d.type_key
         GROUP BY r.respondent ORDER BY 1""",
     "flag_count": "SELECT COUNT(*) FROM demand_clean WHERE value_mwh_flag = ?",
+    "latest_actual_demand": """
+        SELECT r.respondent, MAX(d.period_utc)
+        FROM demand_clean d
+        JOIN region r ON r.region_key = d.region_key
+        JOIN map_series_type m ON m.type_key = d.type_key
+        WHERE m.role = 'actual' AND d.value_mwh IS NOT NULL
+        GROUP BY r.respondent ORDER BY 1""",
+    "df_missing_recent": """
+        SELECT r.respondent, COUNT(*)
+        FROM demand_clean a
+        JOIN region r ON r.region_key = a.region_key
+        JOIN map_series_type ma ON ma.type_key = a.type_key AND ma.role = 'actual'
+        WHERE a.period_utc >= ? AND a.period_utc < ?
+          AND NOT EXISTS (
+              SELECT 1 FROM demand_clean f
+              JOIN map_series_type mf ON mf.type_key = f.type_key AND mf.role = 'forecast'
+              WHERE f.region_key = a.region_key AND f.period_utc = a.period_utc)
+        GROUP BY r.respondent ORDER BY 1""",
+    "newest_batch_demand": "SELECT COUNT(*) FROM demand WHERE retrieved_at = (SELECT MAX(retrieved_at) FROM demand)",
+    "newest_batch_weather": "SELECT COUNT(*) FROM weather WHERE retrieved_at = (SELECT MAX(retrieved_at) FROM weather)",
     "unmapped_locations": "SELECT COUNT(*) FROM location WHERE location_key NOT IN "
                           "(SELECT location_key FROM map_region_location)",
     "unmapped_types": "SELECT COUNT(*) FROM series_type WHERE type_key NOT IN "
@@ -69,11 +104,56 @@ def check(level_if_bad, name, ok, detail):
     print(f"{status:<4}  {name:<52} {detail}")
 
 
+def fmt(t: datetime) -> str:
+    return t.strftime(TIME_FMT)
+
+
+def parse(text: str) -> datetime:
+    return datetime.strptime(text, TIME_FMT).replace(tzinfo=timezone.utc)
+
+
+VOLUME_SCHEMA = """
+CREATE TABLE IF NOT EXISTS validate_volume (
+    run_time TEXT NOT NULL,
+    source   TEXT NOT NULL,
+    rows     INTEGER NOT NULL,
+    PRIMARY KEY (run_time, source)
+) STRICT
+"""
+
+
+def typical_volume(source: str, run_time: datetime):
+    """Median rows of the newest retrieval over earlier runs; None without history."""
+    if not LOG_DB.is_file():
+        return None
+    con = sqlite3.connect(LOG_DB)
+    try:
+        con.execute(VOLUME_SCHEMA)
+        rows = [r for (r,) in con.execute(
+            "SELECT rows FROM validate_volume WHERE source = ? AND run_time < ? ORDER BY run_time DESC LIMIT ?",
+            (source, fmt(run_time), VOLUME_HISTORY_RUNS))]
+    finally:
+        con.close()
+    return statistics.median(rows) if rows else None
+
+
+def save_volume(source: str, run_time: datetime, rows: int) -> None:
+    con = sqlite3.connect(LOG_DB)
+    try:
+        con.execute(VOLUME_SCHEMA)
+        with con:
+            con.execute("INSERT OR REPLACE INTO validate_volume (run_time, source, rows) VALUES (?, ?, ?)",
+                        (fmt(run_time), source, rows))
+    finally:
+        con.close()
+
+
 def one(con, key, params=()):
     return con.execute(SQL[key], params).fetchone()[0]
 
 
-def run_checks(db_path=DB_PATH):
+def run_checks(db_path=DB_PATH, run_time=None, record_volume=False):
+    run_time = run_time or datetime.now(timezone.utc)
     con = connect(db_path)
     try:
         # STOP 1-2: same row count as the raw tables (flag, don't delete).
@@ -118,30 +198,66 @@ def run_checks(db_path=DB_PATH):
         check("WARN", f"NULL share at most {cfg.WARN_NULL_SHARE:.0%} per region x series", not over,
               ", ".join(over) if over else "all within")
 
-        # WARN 8: freshness / coverage - every region and location reaches the latest hour we have.
-        latest = con.execute(SQL["latest_demand"]).fetchall() + con.execute(SQL["latest_weather"]).fetchall()
-        newest = max((t for _, t in latest), default=None)
-        behind = [f"{name} {t}" for name, t in latest if t != newest]
-        check("WARN", "every region and location has data in the latest hour", not behind,
-              f"latest {newest}; " + (", ".join(behind) if behind else f"{len(latest)} of {len(latest)}"))
+        # WARN 8 (M5): freshness from the run time - the whole feed stopping shows up here.
+        stale = []
+        for name, latest in con.execute(SQL["latest_actual_demand"]):
+            if latest < fmt(run_time - timedelta(hours=DEMAND_FRESH_HOURS)):
+                stale.append(f"{name} D {latest}")
+        for name, latest in con.execute(SQL["latest_weather"]):
+            if latest < fmt(run_time - timedelta(hours=WEATHER_FRESH_HOURS)):
+                stale.append(f"{name} weather {latest}")
+        check("WARN", "every feed is fresh relative to the run time", not stale,
+              (", ".join(stale) if stale else "all fresh")
+              + f" (run time {fmt(run_time)}; D <= {DEMAND_FRESH_HOURS} h, weather <= {WEATHER_FRESH_HOURS} h old)")
 
-        # WARN 9 (data-specific): DF should cover every hour that D covers.
-        gaps = [f"{r} {a - f}" for r, a, f in con.execute(SQL["df_vs_d_hours"]) if a != f]
-        check("WARN", "DF has as many hours as D in every region", not gaps,
-              ("hours missing in DF: " + ", ".join(gaps)) if gaps else "equal")
+        # WARN 9: per entity - one region or location going quiet while the others continue.
+        behind = []
+        for key in ("latest_actual_demand", "latest_weather"):
+            latest = con.execute(SQL[key]).fetchall()
+            newest = max((t for _, t in latest), default=None)
+            for name, t in latest:
+                if parse(t) < parse(newest) - timedelta(hours=ENTITY_LAG_HOURS):
+                    behind.append(f"{name} {t} (newest {newest})")
+        check("WARN", f"no region or location over {ENTITY_LAG_HOURS} h behind the others", not behind,
+              ", ".join(behind) if behind else "all within")
 
-        # WARN 10 (data-specific): no stuck values and no forecast mismatches.
-        for flag in ("stuck_value", "forecast_mismatch"):
+        # WARN 10 (data-specific): DF covers every recent hour that D covers. Older gaps are known (M3 report);
+        # comparing the whole history made this a permanent WARN, so it now looks at recent days only.
+        lo, hi = (fmt(run_time - timedelta(days=d)) for d in DF_RECENT_DAYS)
+        gaps = [f"{r} {n}" for r, n in con.execute(SQL["df_missing_recent"], (lo, hi))]
+        check("WARN", "DF covers every D hour in recent days", not gaps,
+              (f"hours missing in DF ({lo} .. {hi}): " + ", ".join(gaps)) if gaps else f"equal ({lo} .. {hi})")
+
+        # WARN 11 (data-specific): no new stuck values or forecast mismatches beyond the documented ones.
+        for flag, known in (("stuck_value", 0), ("forecast_mismatch", KNOWN_FORECAST_MISMATCH)):
             n = one(con, "flag_count", (flag,))
-            check("WARN", f"no {flag} flags in demand_clean", n == 0, f"{n} rows")
+            check("WARN", f"no new {flag} flags in demand_clean", n <= known,
+                  f"{n} rows ({known} known and documented)")
+
+        # WARN 12 (M5): volume - rows delivered by the newest retrieval, compared with earlier runs.
+        volumes = {"demand": one(con, "newest_batch_demand"), "weather": one(con, "newest_batch_weather")}
+        odd = []
+        for source, rows in volumes.items():
+            usual = typical_volume(source, run_time) if record_volume else None
+            if rows == 0 or (usual and rows > VOLUME_FACTOR * usual):
+                odd.append(f"{source} {rows:,} (usual {usual:,.0f})" if usual else f"{source} {rows:,}")
+            if record_volume:
+                save_volume(source, run_time, rows)
+        check("WARN", "newest retrieval has a usual number of rows", not odd,
+              ", ".join(odd) if odd else ", ".join(f"{k} {v:,}" for k, v in volumes.items()))
     finally:
         con.close()
     return "STOP" not in results
 
 
 if __name__ == "__main__":
-    db = Path(sys.argv[1]) if len(sys.argv) > 1 else DB_PATH
-    ok = run_checks(db)
+    parser = argparse.ArgumentParser(description="Data-quality checks on the cleaned layer.")
+    parser.add_argument("db", nargs="?", type=Path, default=DB_PATH, help="database to check (default: data/grid.db)")
+    parser.add_argument("--run-time", help="pipeline clock, e.g. 2026-11-20T08:10Z (default: now, UTC)")
+    args = parser.parse_args()
+    clock = parse(args.run_time) if args.run_time else datetime.now(timezone.utc)
+    # Volume history is recorded only for the real database, never for test copies.
+    ok = run_checks(args.db, clock, record_volume=args.db.resolve() == DB_PATH.resolve())
     stops, warns = results.count("STOP"), results.count("WARN")
     print(f"\n{results.count('PASS')} PASS · {warns} WARN · {stops} STOP")
     sys.exit(0 if ok else 1)

@@ -34,8 +34,11 @@ STEPS = [
     ("src/ingest.py", 1800, True),
     ("src/load.py", 1800, False),
     ("src/clean.py", 1800, False),
-    ("src/validate.py", 600, False),
+    ("src/validate.py", 600, True),
 ]
+# Drill hook, off by default: PIPELINE_TIMEOUT_SECONDS=5 gives every step a 5-second timeout,
+# so the "step that hangs" drill needs no code change (docs/pipeline.md, Drills).
+TIMEOUT_OVERRIDE = os.environ.get("PIPELINE_TIMEOUT_SECONDS")
 TIMEOUT_EXIT = 124      # same convention as the Unix `timeout` command
 LOCKED_EXIT = 75        # EX_TEMPFAIL: try again later
 STALE_LOCK_SECONDS = 2 * 3600  # longer than all timeouts together (6000 s): a lock this old was left by a crash or power loss
@@ -92,6 +95,8 @@ def last_line(text: str) -> str:
 
 def run_step(script, timeout, takes_run_time, run_time):
     """Run one step as a separate process. Returns (exit_code, detail)."""
+    if TIMEOUT_OVERRIDE:
+        timeout = int(TIMEOUT_OVERRIDE)
     cmd = [sys.executable, script]
     if takes_run_time:
         cmd += ["--run-time", run_time]

@@ -19,9 +19,15 @@ _FILE_TS = re.compile(r"^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z_")
 _HOUR = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2})(?::(\d{2}))?$")
 
 
-def connect(db_path=DB_PATH) -> sqlite3.Connection:
-    """Open the database, switch foreign keys on, and make sure every table exists."""
+def connect(db_path=DB_PATH, create=False) -> sqlite3.Connection:
+    """Open the database, switch foreign keys on, and make sure every table exists.
+
+    Only load.py builds the database (create=True). Every other step refuses a missing file:
+    a wrong path must fail loudly instead of SQLite silently creating an empty database.
+    """
     db_path = Path(db_path)
+    if not create and not db_path.is_file():
+        raise FileNotFoundError(f"database not found: {db_path} (build it with python src/load.py)")
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(db_path)
     con.execute("PRAGMA foreign_keys = ON")  # first thing, on every connection
