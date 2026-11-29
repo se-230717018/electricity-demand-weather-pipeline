@@ -153,9 +153,29 @@ After building the database (*How to build and check everything* above):
 jupyter nbconvert --to notebook --execute --inplace notebooks/m4_eda.ipynb
 ```
 
+## Pipeline (M5)
+
+One command runs every step (ingest → load → clean → validate) and stops at the first failure:
+
+```bash
+python src/run_pipeline.py                 # fetch, load, clean, validate
+python src/run_pipeline.py --skip-ingest   # rebuild from landed raw data, no API calls
+python src/monitor.py                      # is it healthy?
+```
+
+**Schedule:** hourly at minute 26 with Windows Task Scheduler; the exported task is
+[`ops/task_scheduler.xml`](ops/task_scheduler.xml), which calls [`ops/run_pipeline.bat`](ops/run_pipeline.bat).
+`monitor.py` has its own hourly task ([`ops/run_monitor.bat`](ops/run_monitor.bat)).
+
+**When it fails:** the runner stops at the failing step, does not run the later ones, and exits with that step's code
+(124 for a timeout, 75 if another run is still going); every step is recorded in `data/pipeline_log.db`. A missed or
+failed run loses nothing: the next run starts from the last landed hour minus an overlap and fills the gap, and
+`monitor.py` raises an ALARM for the gap, missing hours and stale data. Design, operations and evidence:
+**[docs/pipeline.md](docs/pipeline.md)**.
+
 ## Status
 
-M4 — exploratory analysis complete
+M5 — pipeline running on a schedule since 2026-11-28 17:26 UTC
 
 ## Team
 
@@ -286,6 +306,7 @@ Quarantined records are counted in the load summary, so nothing disappears witho
 ### Change over time
 
 Every ingestion run re-downloads the full period, so the same (location, hour) can arrive in several raw files.
+*(M5: ingestion is now incremental with an overlap, and the guard is strict, `>`; see [docs/pipeline.md](docs/pipeline.md).)*
 We treat this as **type 1 change: the latest retrieval wins**. Rows are upserted with
 `ON CONFLICT ... DO UPDATE ... WHERE excluded.retrieved_at >= weather.retrieved_at`, so a newer file overwrites
 an older value and an older file never overwrites a newer one. The database keeps only the current value; the full
