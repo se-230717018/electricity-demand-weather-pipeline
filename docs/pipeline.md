@@ -107,7 +107,58 @@ _(Esma — one query and its output: first run, last run, runs, days, failures b
 
 ### Missed runs
 
-_(Esma — what we did, the ALARM, completeness before and after.)_
+**Deliberate (drill).** After the scheduled run at 2026-11-29 12:26 UTC we disabled the task
+(`Disable-ScheduledTask -TaskName "DSE Pipeline"`), so the runs at 13:26, 14:26 and 15:26 never happened. At 15:37 we ran
+`monitor.py` (with `--demand-lag-hours 1`, so the newest hours count), then re-enabled the task and started it
+(`Enable-ScheduledTask`, `Start-ScheduledTask`), and ran `monitor.py` again after that run.
+
+Before the recovery run:
+
+```text
+monitor.py | now 2026-11-29T15:37Z
+ALARM  last fully successful run                    2026-11-29T12:26Z, 3.2 h ago (limit 3 h)
+PASS   no gaps between runs over 7 days             none over 2.5 h since 2026-11-22T15:37Z
+ALARM  demand complete for every hour (calendar)    3 hours with < 3 regions: 2026-11-29T12:00Z (0), 2026-11-29T13:00Z (0), 2026-11-29T14:00Z (0)
+PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-24T16:00Z .. 2026-11-27T15:00Z
+PASS   every feed fresh relative to now             D <= 24 h, weather <= 72 h old
+
+3 PASS · 2 ALARM
+```
+
+After the recovery run (run time 15:38 UTC):
+
+```text
+monitor.py | now 2026-11-29T15:42Z
+PASS   last fully successful run                    2026-11-29T15:38Z, 0.1 h ago (limit 3 h)
+ALARM  no gaps between runs over 7 days             2026-11-29T12:26Z -> 2026-11-29T15:38Z (3.2 h)
+PASS   demand complete for every hour (calendar)    3 regions in all 72 hours 2026-11-26T15:00Z .. 2026-11-29T14:00Z
+PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-24T16:00Z .. 2026-11-27T15:00Z
+PASS   every feed fresh relative to now             D <= 24 h, weather <= 72 h old
+
+4 PASS · 1 ALARM
+```
+
+Completeness before → after: demand hours 12:00, 13:00 and 14:00 UTC had 0 of 3 regions, afterwards 3 of 3; nothing was
+lost, because the run started 48 h before the last landed EIA hour. The gap stays an ALARM for seven days: it is the
+record that runs were missed, not a fault.
+
+**Real (not planned).** The scheduled run at 2026-11-29 01:26 UTC failed in `ingest.py`
+(`Open-Meteo: 2 files, 528 records - 1 FAILED`, exit 1); the runner stopped before `load.py`. The next run (02:26)
+succeeded and, because both sources are fetched with an overlap, re-fetched the hours the failed run would have brought.
+
+**Every monitor check shown to ALARM.** Last success and completeness: the "before" output above. Gaps: the "after"
+output. Freshness: checking as of a later time, `python src/monitor.py --now 2026-12-03T12:00Z`:
+
+```text
+monitor.py | now 2026-12-03T12:00Z
+ALARM  last fully successful run                    2026-11-29T15:38Z, 92.4 h ago (limit 3 h)
+ALARM  no gaps between runs over 7 days             2026-11-29T12:26Z -> 2026-11-29T15:38Z (3.2 h)
+ALARM  demand complete for every hour (calendar)    72 hours with < 3 regions: 2026-11-30T01:00Z (0), ... 67 more
+ALARM  weather complete for every hour (calendar)   61 hours with < 3 locations: 2026-11-29T00:00Z (0), ... 56 more
+ALARM  every feed fresh relative to now             CISO D 2026-11-29T14:00Z, ERCO D 2026-11-29T14:00Z, NYIS D 2026-11-29T14:00Z, CISO weather 2026-11-28T23:00Z, ERCO weather 2026-11-28T23:00Z, NYIS weather 2026-11-28T23:00Z
+
+0 PASS · 5 ALARM
+```
 
 ### Drills
 
@@ -117,7 +168,7 @@ _(Esma — what we did, the ALARM, completeness before and after.)_
 | A step that fails | Esma | `python ops/drill_step_fail.py on` plants a trigger that aborts every insert into `demand_clean`; `python src/run_pipeline.py --skip-ingest`; then `... off`. | `clean.py`: `STATUS: FAILED - the cleaning run was rolled back; the cleaned layer is unchanged`, exit 1; runner stopped before `validate.py`. Run log: `2026-11-28T18:48Z src/clean.py 1 ERROR: IntegrityError: drill: injected failure`. The next scheduled run (19:26Z) succeeded. |
 | A step that hangs | Esma | `$env:PIPELINE_TIMEOUT_SECONDS = "5"` (drill hook in `run_pipeline.py`, off by default) and `--skip-ingest`, so `load.py` cannot finish in time. | Runner killed `load.py` after 5 s: `PIPELINE FAILED at src/load.py with exit code 124`. Run log: `2026-11-28T18:50Z src/load.py 124 timeout after 5 s`. `load.py` writes in one transaction, so the killed run left the database unchanged; the next scheduled run passed `validate.py` with 0 STOP. |
 | Two runs at once | Esma | Two terminals, `python src/run_pipeline.py --skip-ingest` in both, the second started while the first was running. | Second: `Another pipeline run is in progress (pipeline.lock exists). Nothing was run.`, exit 75, no row in the run log. The first finished normally (`PIPELINE OK`). |
-| Missed runs | | | |
+| Missed runs | Esma | Task disabled after the 12:26 UTC run; 13:26, 14:26, 15:26 missed; re-enabled and started at 15:38. | `monitor.py` before: ALARM last success (3.2 h) and completeness (3 demand hours with 0 regions); after: gap ALARM 12:26 → 15:38 (3.2 h), completeness PASS. Run log: no rows between 12:26 and 15:38. Full outputs under Missed runs. |
 | An old file re-loaded | İrem | On a copy of the database and raw folder (`/tmp/m5_drill`): a fake NYIS file with 99.9 °C at 2026-09-25 12:00 UTC, loaded first with an older stamp (`20261001T000000Z`), then with a newer one (`20261231T000000Z`). | Before: 12.9 °C from `20261127T181404Z_NYIS.json`. Older stamp: still 12.9 °C, same file — the old file could not undo the newer value. Newer stamp (control): 99.9 °C. The newest `retrieved_at` wins whatever the load order; the real database was not touched. |
 
 ### monitor.py on the day we tagged
@@ -131,7 +182,7 @@ _(Esma — pasted output.)_
 - **Provisional values younger than 8 days** may change in ways our 10-day overlap does not cover; we have not measured it.
 - **The default archive model can change** (Open-Meteo's "best match" mixes models). A change would silently shift values; comparing two retrievals would only catch it inside the overlap window.
 - **The newest landed file decides the start.** A file landed by hand with a later timestamp but less data could make the next run start too late. Files should only be landed by `ingest.py`.
-- **Demand and weather can end on different days** while EIA ingestion is not incremental; validate.py's "latest hour" WARN shows it.
+- **Demand and weather end on different days by design** (weather up to the day before the run time, demand up to the run time), so freshness and completeness use separate thresholds for each source.
 
 **Runner, schedule, monitor (Esma):**
 - **One laptop.** If it is off, nothing runs and `monitor.py` (same laptop) cannot raise its ALARM either; we only
