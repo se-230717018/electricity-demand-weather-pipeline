@@ -9,7 +9,28 @@ Schedule: [`ops/`](../ops/)
 
 ## 1. The graph
 
-_(Esma — diagram ingest → load → clean → validate; one line per step: input, output, rebuildable from.)_
+```mermaid
+flowchart LR
+    A[EIA API] --> I[ingest.py]
+    B[Open-Meteo API] --> I
+    I -->|data/raw/| L[load.py]
+    L -->|M2 tables| C[clean.py]
+    C -->|cleaned layer| V[validate.py]
+    R[run_pipeline.py] -.runs in order.-> I & L & C & V
+    R -.one row per step.-> G[(data/pipeline_log.db)]
+    M[monitor.py] -.reads.-> G
+```
+
+| Step | Input | Output | Rebuildable from |
+|---|---|---|---|
+| `ingest.py --run-time T` | EIA and Open-Meteo APIs; newest landed files (to find where to start) | new JSON files in `data/raw/eia/`, `data/raw/open_meteo/` | the APIs (both keep their full history, §2) |
+| `load.py` | every file in `data/raw/` | M2 tables (`region`, `series_type`, `location`, `demand`, `weather`, `quarantine`) in `data/grid.db` | `data/raw/` alone |
+| `clean.py` | M2 tables, `data/mappings/*.csv` | cleaned layer (`demand_clean`, `weather_clean`, mapping tables, views) | M2 tables |
+| `validate.py --run-time T` | cleaned layer, M2 tables | PASS / WARN / STOP report; exit 1 on any STOP | — (reads only; volume history in `pipeline_log.db`) |
+
+`run_pipeline.py` runs the four steps as separate processes and stops at the first failure. `monitor.py` runs on its
+own schedule and reads the run log and the database read-only. Only `load.py` may create `data/grid.db`; every other
+step refuses a missing file (`connect(create=False)` in `src/db.py`).
 
 ## 2. Design decisions
 
@@ -19,10 +40,10 @@ _(Esma — diagram ingest → load → clean → validate; one line per step: in
 | Ingestion: where each run starts (Open-Meteo) | Per location: the last hour with a value in the newest landed file, minus the overlap (`START_DATE` if nothing has landed). Ends on the day before `--run-time`. | Starting from the data, not the retrieval time, closes any gap: the first incremental run (27 Nov) requested 20 Sep–26 Nov and filled 1 Oct–26 Nov (+4,104 rows) on its own. The run-time day is never requested because the archive fills it with forecast values, including hours after the run time. |
 | Overlap (EIA) | | |
 | Overlap (Open-Meteo) | 10 days (`OPEN_METEO_OVERLAP_DAYS` in `src/ingest.py`) | Values older than 8 days never changed between two retrievals, and the reanalysis (ERA5) lags ~6 days (delay table below). 10 days covers both with a margin; the cost is 240 extra hours per location per run. |
-| Loading | full reload / manifest | |
+| Loading | full reload of every raw file, every run | Simplest correct choice: the guarded upsert (next row) makes reloading idempotent, so there is no manifest to keep in step. Cost: about 280 files and 20 s per run today; the files grow by about 6 per run, so this stays cheap for months. |
 | Version rule | retrieved_at | Neither source has a version stamp, so the file's UTC retrieval time is used. Guarded upsert `WHERE excluded.retrieved_at > <table>.retrieved_at` (weather and location: `src/load_weather.py`). Shown in the "old file re-loaded" drill. |
 | Cleaning | full rebuild | Flags are always computed on the whole history, so batch boundaries cannot change them. Consequence: old flags can change as history grows — after adding 1 Oct–26 Nov weather, CISO's `unusual_high` temperature hours went from 64 to 76 because the median and MAD moved. |
-| The clock | `--run-time`, default now | |
+| The clock | `--run-time`, default now (UTC) | `run_pipeline.py` reads the clock once and passes it to `ingest.py` (where to stop) and `validate.py` (freshness). `datetime.now()` appears elsewhere only in log timestamps and in `monitor.py`, which watches from outside. A past run time replays a run: `python src/run_pipeline.py --run-time 2026-11-20T08:10Z`. |
 
 ### How late our data arrives
 
@@ -52,19 +73,33 @@ _(İrem)_
 
 ## 3. Operations
 
-_(Esma — run by hand, rebuild / backfill, exit codes, logs.)_
-
-- Run by hand:
-- Rebuild / backfill:
-- Exit codes: 0 success · 1 a step failed (see the closing line and the run log) · 2 bad arguments ·
-  75 already running · 124 a step timed out
-- Logs:
+- **Run by hand:** `python src/run_pipeline.py` (fetch, load, clean, validate). Add `--skip-ingest` to rebuild from
+  landed raw files without calling any API, `--run-time 2026-11-20T08:10Z` to run as of another time.
+- **Rebuild from scratch:** delete `data/grid.db`, then `python src/run_pipeline.py --skip-ingest`. The run log
+  (`data/pipeline_log.db`) is a separate file, so a rebuild never deletes the run history.
+- **Backfill after an outage:** nothing to do: the next run starts from the last landed hour minus the overlap
+  (EIA 48 h, Open-Meteo 10 days), whatever its age.
+- **Exit codes:** 0 success · 1 a step failed (closing line and run log name the step) · 2 bad arguments ·
+  75 another run is in progress (`data/pipeline.lock`; a lock older than 2 h is treated as left by a crash and removed) ·
+  124 a step timed out (ingest, load, clean 1,800 s; validate 600 s; about 5× the slowest run we saw).
+- **Logs:** every step's output goes to `logs/pipeline.log` (scheduled runs, via `ops/run_pipeline.bat`) and its last
+  line to the run log; `monitor.py` writes to `logs/monitor.log`. Both `logs/` and the run log are git-ignored.
+- **Check health:** `python src/monitor.py` (exit 1 on any ALARM); `python ops/run_log_summary.py` for the run log.
 
 ## 4. Evidence
 
 ### The schedule
 
-_(Esma — machine, interval, ops/ file.)_
+- **Machine:** Esma's Windows laptop (repository folder on the desktop), Task Scheduler. A second copy of the same
+  schedule ran on Tuba's laptop as a backup; the evidence in this report comes from Esma's laptop only.
+- **Interval:** hourly, at minute 26 (EIA demand is hourly). Task settings: start a missed run when the machine is
+  available again, never start a second instance, stop a run after 2 h.
+- **Files:** [`ops/task_scheduler.xml`](../ops/task_scheduler.xml) (the exported task) calls
+  [`ops/run_pipeline.bat`](../ops/run_pipeline.bat), which runs the venv's Python with UTF-8 output and appends to
+  `logs/pipeline.log`. `monitor.py` has its own hourly task at minute 41 ([`ops/run_monitor.bat`](../ops/run_monitor.bat)),
+  so it still reports when the pipeline stops running.
+- **Started:** 2026-11-28 17:26 UTC. We started the schedule late (one day before the due date), so the run log covers
+  about one day, not the seven the brief asks for; see §4 The run log.
 
 ### The run log
 
@@ -78,10 +113,10 @@ _(Esma — what we did, the ALARM, completeness before and after.)_
 
 | Drill | Who | What we did | What the run log / runner / monitor showed |
 |---|---|---|---|
-| Credential failure | | | |
-| A step that fails | | | |
-| A step that hangs | | | |
-| Two runs at once | | | |
+| Credential failure | Esma | `$env:EIA_API_KEY = "wrong-key"` (overrides `.env` for one terminal only), then `python src/run_pipeline.py`. | EIA answered HTTP 403; `ingest.py` raised `AuthError` and exited 1; runner: `PIPELINE FAILED at src/ingest.py with exit code 1`, no later step ran. Run log: `2026-11-28T18:40Z src/ingest.py 1 AuthError: authentication failed (HTTP 403)`. The message names the URL only, never the key. |
+| A step that fails | Esma | `python ops/drill_step_fail.py on` plants a trigger that aborts every insert into `demand_clean`; `python src/run_pipeline.py --skip-ingest`; then `... off`. | `clean.py`: `STATUS: FAILED - the cleaning run was rolled back; the cleaned layer is unchanged`, exit 1; runner stopped before `validate.py`. Run log: `2026-11-28T18:48Z src/clean.py 1 ERROR: IntegrityError: drill: injected failure`. The next scheduled run (19:26Z) succeeded. |
+| A step that hangs | Esma | `$env:PIPELINE_TIMEOUT_SECONDS = "5"` (drill hook in `run_pipeline.py`, off by default) and `--skip-ingest`, so `load.py` cannot finish in time. | Runner killed `load.py` after 5 s: `PIPELINE FAILED at src/load.py with exit code 124`. Run log: `2026-11-28T18:50Z src/load.py 124 timeout after 5 s`. `load.py` writes in one transaction, so the killed run left the database unchanged; the next scheduled run passed `validate.py` with 0 STOP. |
+| Two runs at once | Esma | Two terminals, `python src/run_pipeline.py --skip-ingest` in both, the second started while the first was running. | Second: `Another pipeline run is in progress (pipeline.lock exists). Nothing was run.`, exit 75, no row in the run log. The first finished normally (`PIPELINE OK`). |
 | Missed runs | | | |
 | An old file re-loaded | İrem | On a copy of the database and raw folder (`/tmp/m5_drill`): a fake NYIS file with 99.9 °C at 2026-09-25 12:00 UTC, loaded first with an older stamp (`20261001T000000Z`), then with a newer one (`20261231T000000Z`). | Before: 12.9 °C from `20261127T181404Z_NYIS.json`. Older stamp: still 12.9 °C, same file — the old file could not undo the newer value. Newer stamp (control): 99.9 °C. The newest `retrieved_at` wins whatever the load order; the real database was not touched. |
 
@@ -90,10 +125,22 @@ _(Esma — what we did, the ALARM, completeness before and after.)_
 _(Esma — pasted output.)_
 
 ## 5. What can still go wrong
+
+
 **Open-Meteo / weather (İrem):**
 - **Provisional values younger than 8 days** may change in ways our 10-day overlap does not cover; we have not measured it.
 - **The default archive model can change** (Open-Meteo's "best match" mixes models). A change would silently shift values; comparing two retrievals would only catch it inside the overlap window.
 - **The newest landed file decides the start.** A file landed by hand with a later timestamp but less data could make the next run start too late. Files should only be landed by `ingest.py`.
 - **Demand and weather can end on different days** while EIA ingestion is not incremental; validate.py's "latest hour" WARN shows it.
 
-_(Everyone — the failures this pipeline would not catch.)_
+**Runner, schedule, monitor (Esma):**
+- **One laptop.** If it is off, nothing runs and `monitor.py` (same laptop) cannot raise its ALARM either; we only
+  find out when someone looks. A check on a second machine would catch it.
+- **An EIA window with no rows passes silently.** `ingest.py` treats an empty EIA answer as "nothing new" and exits 0;
+  a stopped EIA feed shows only in freshness (`validate.py` WARN, `monitor.py` ALARM after 24 h).
+- **A killed run can leave its lock.** A lock younger than 2 h blocks every run until it expires (exit 75); runs in
+  that window are missed and show as a gap.
+- **Two copies of the schedule** (Esma, Tuba) fetch independently; their databases differ slightly and cannot be
+  merged, so the report uses one of them.
+- **Thresholds come from one day of runs.** `DEMAND_LAG_HOURS = 12` and the volume factor 10 have not been tested
+  against a slow EIA week; they may need to change after more evidence.
