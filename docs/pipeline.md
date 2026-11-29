@@ -3,10 +3,6 @@
 Milestone M5 · Runner: [`src/run_pipeline.py`](../src/run_pipeline.py) · Monitor: [`src/monitor.py`](../src/monitor.py) ·
 Schedule: [`ops/`](../ops/)
 
-> **Who writes what** (delete this box before the final commit). Edit only your own parts; `git pull` before you start
-> and again before you push. İrem: everything Open-Meteo. Tuba: everything EIA. Esma: graph, runner, operations,
-> schedule, run log, monitor. Drills: whoever ran the drill writes its entry.
-
 ## 1. The graph
 
 ```mermaid
@@ -86,7 +82,6 @@ ends there) but sometimes lags by a few hours. The negative minimum (−0.8 h) c
 `--run-time 2026-11-28T18:00Z` at 17:14 UTC, so its window ended after the retrieval. We saw no revisions, neither
 within 48 h nor after two months. What we could not measure: DF over a full day (our runs cover 17 hours), and
 revisions of hours older than 48 h other than 28–30 Sep.
-_(Tuba)_
 
 #### Open-Meteo
 | Evidence | Result |
@@ -96,7 +91,6 @@ _(Tuba)_
 | Same window with `models=era5` | ERA5 ends on 2026-11-21 23:00 UTC: the reanalysis lags 5.8 days. |
 
 So Open-Meteo data has no delay in the usual sense (it is always "there"), but the most recent days are provisional. We never request the run-time day, and every run re-fetches the last 10 days so that provisional values are replaced by later versions (newest `retrieved_at` wins). What we could not measure: how often values *younger* than 8 days change.
-_(İrem)_
 
 ### The source's memory
 
@@ -112,11 +106,9 @@ How we notice: a failed or rejected request makes `ingest.py` exit 1, so the run
 step (credential drill); missed runs show as gaps and incomplete demand hours in `monitor.py`. A region that stops
 publishing does not fail a run (no new rows is allowed), so it shows only in freshness (`validate.py` WARN,
 `monitor.py` ALARM after 24 h).
-_(Tuba)_
 
 #### Open-Meteo
 The historical archive goes back to 1940, so an outage of any length can be recovered: the next run asks from the last landed hour, whatever its age. A very long outage is caught up in chunks of at most `OPEN_METEO_MAX_CATCHUP_DAYS` (3,650 days) per run. A stopped Open-Meteo feed would show in freshness from the run time and in completeness (`monitor.py`); a failed request makes `ingest.py` exit 1.
-_(İrem)_
 
 ## 3. Operations
 
@@ -150,7 +142,32 @@ _(İrem)_
 
 ### The run log
 
-_(Esma — one query and its output: first run, last run, runs, days, failures by step and cause.)_
+`python ops/run_log_summary.py` (the SQL is in the script; scheduled runs are the ones at minute 26), on the day we
+tagged:
+
+```text
+first run 2026-11-28T16:50Z | last run 2026-11-29T19:28Z | runs 35 (scheduled 24) | days 2 | failed runs 5
+
+scheduled runs per day (UTC):
+  2026-11-28    7 runs  0 failed
+  2026-11-29   17 runs  1 failed
+
+failed steps:
+  2026-11-28T18:40Z  src/ingest.py    exit 1    AuthError: authentication failed (HTTP 403) for https://api.eia.gov/v2/electricity/rto/region-data/data/
+  2026-11-28T18:40Z  src/ingest.py    exit 1    AuthError: authentication failed (HTTP 403) for https://api.eia.gov/v2/electricity/rto/region-data/data/
+  2026-11-28T18:48Z  src/clean.py     exit 1    ERROR: IntegrityError: drill: injected failure
+  2026-11-28T18:50Z  src/load.py      exit 124  timeout after 5 s
+  2026-11-29T01:26Z  src/ingest.py    exit 1    Open-Meteo: 2 files, 528 records - 1 FAILED
+```
+
+Failures and causes: four are drills (the credential drill was run twice), one is real (01:26 UTC, one Open-Meteo
+request failed; the next run recovered it). Runs by hand (11) are tests and drills, plus the recovery run at 15:38 UTC
+started with `Start-ScheduledTask`.
+
+**Honest limit.** The log covers 2026-11-28 17:26 UTC to the day we tagged: two UTC days of scheduled runs, not the
+seven the brief requires, because we started the schedule late. The schedule keeps running; with the instructor's
+permission we will submit the longer run log by 2 December under the tag `m5-runlog`, changing only this evidence
+(run log summary and `monitor.py` output), not the code.
 
 ### Missed runs
 
@@ -220,7 +237,18 @@ ALARM  every feed fresh relative to now             CISO D 2026-11-29T14:00Z, ER
 
 ### monitor.py on the day we tagged
 
-_(Esma — pasted output.)_
+```text
+monitor.py | now 2026-11-29T19:31Z
+PASS   last fully successful run                    2026-11-29T19:26Z, 0.1 h ago (limit 3 h)
+ALARM  no gaps between runs over 7 days             2026-11-29T12:26Z -> 2026-11-29T15:38Z (3.2 h)
+PASS   demand complete for every hour (calendar)    3 regions in all 72 hours 2026-11-26T08:00Z .. 2026-11-29T07:00Z
+PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-24T20:00Z .. 2026-11-27T19:00Z
+PASS   every feed fresh relative to now             D <= 24 h, weather <= 72 h old
+
+4 PASS · 1 ALARM
+```
+
+The one ALARM is the deliberate missed-run drill (12:26 → 15:38 UTC); it stays for seven days by design.
 
 ## 5. What can still go wrong
 **EIA / demand (Tuba):**
