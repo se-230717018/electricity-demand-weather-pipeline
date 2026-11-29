@@ -36,9 +36,9 @@ step refuses a missing file (`connect(create=False)` in `src/db.py`).
 
 | Decision | Our choice | Why |
 |---|---|---|
-| Ingestion: where each run starts (EIA) | | |
+| Ingestion: where each run starts (EIA) | Per region: the newest hour with a demand (D) value in that region's newest landed run, minus the overlap (`START_DATE` if nothing has landed). Ends at the hour of `--run-time`. No catch-up limit. | Starting from the data, not the retrieval time, closes any gap: the first incremental run (28 Nov 17:12 UTC) requested 2026-09-28T23 … 2026-11-28T17 and filled 1 Oct–28 Nov (+8,408 demand rows) on its own. D decides the start, not DF, because DF can be published ahead of or behind D. EIA returns pages of 5,000 rows, so a gap of any length is fetched in one run; a window with no new rows yet is not an error. |
 | Ingestion: where each run starts (Open-Meteo) | Per location: the last hour with a value in the newest landed file, minus the overlap (`START_DATE` if nothing has landed). Ends on the day before `--run-time`. | Starting from the data, not the retrieval time, closes any gap: the first incremental run (27 Nov) requested 20 Sep–26 Nov and filled 1 Oct–26 Nov (+4,104 rows) on its own. The run-time day is never requested because the archive fills it with forecast values, including hours after the run time. |
-| Overlap (EIA) | | |
+| Overlap (EIA) | 48 hours (`EIA_OVERLAP_HOURS` in `src/ingest.py`) | At retrieval the newest D hour was at most 1.4 h old and DF at most 5.2 h old, and no value changed after it first appeared (delay table below). 48 h covers that with a wide margin at no extra request: 48 h × 2 series is 96 rows per region, still one page. The guarded upsert (`>` on `retrieved_at`, `src/load_eia.py`) makes re-fetched hours update, never duplicate. |
 | Overlap (Open-Meteo) | 10 days (`OPEN_METEO_OVERLAP_DAYS` in `src/ingest.py`) | Values older than 8 days never changed between two retrievals, and the reanalysis (ERA5) lags ~6 days (delay table below). 10 days covers both with a margin; the cost is 240 extra hours per location per run. |
 | Loading | full reload of every raw file, every run | Simplest correct choice: the guarded upsert (next row) makes reloading idempotent, so there is no manifest to keep in step. Cost: about 280 files and 20 s per run today; the files grow by about 6 per run, so this stays cheap for months. |
 | Version rule | retrieved_at | Neither source has a version stamp, so the file's UTC retrieval time is used. Guarded upsert `WHERE excluded.retrieved_at > <table>.retrieved_at` (weather and location: `src/load_weather.py`). Shown in the "old file re-loaded" drill. |
@@ -49,7 +49,44 @@ step refuses a missing file (`connect(create=False)` in `src/db.py`).
 
 #### EIA
 
-_(Tuba — the query and its output: max delay per region and series, D and DF; do old values get revised?)_
+Measured with `python src/eia_lateness.py`, which reads only the landed raw files (the database keeps only the newest
+version of each hour; the raw files keep every version we retrieved). Measured on the raw files of the backup schedule
+(Tuba's laptop, same code), whose runs stop at 2026-11-29 10:10 UTC when it lost its internet connection.
+
+| Evidence | Result |
+|---|---|
+| Newest hour with a value at retrieval, 21 runs, 2026-11-28 17:12 … 2026-11-29 10:10 UTC | D: 1.2–1.4 h behind the retrieval in all three regions. DF: median 0.2 h; max 2.2 h (CISO), 4.2 h (ERCO), 5.2 h (NYIS). |
+| Same hour re-fetched by later runs (48 h overlap), 980–1,000 comparisons per region and series | 0 values changed; 0 hours went from NULL to a value. |
+| 28–30 Sep (49 hours) retrieved on 2026-10-10 and again on 2026-11-28 (`--since 2026-10-10`) | 0 of 294 values (49 h × 3 regions × 2 series) changed after two months. |
+
+```text
+21 EIA runs since 2026-11-28 (2026-11-28T17:12Z .. 2026-11-29T10:10Z)
+
+1) Lateness: hours from retrieval back to the newest hour with a value
+   region series  runs   min h  median h   max h
+   CISO   D         21     1.2       1.2     1.4
+   CISO   DF        21    -0.8       0.2     2.2
+   ERCO   D         21     1.2       1.2     1.4
+   ERCO   DF        21    -0.8       0.2     4.2
+   NYIS   D         21     1.2       1.2     1.4
+   NYIS   DF        21    -0.8       0.2     5.2
+
+2) Do values change after they first appear? (same hour, consecutive runs)
+   region series  compared  changed  oldest change h  NULL->value
+   CISO   D            980        0                -            0
+   CISO   DF          1000        0                -            0
+   ERCO   D            980        0                -            0
+   ERCO   DF           995        0                -            0
+   NYIS   D            980        0                -            0
+   NYIS   DF           991        0                -            0
+```
+
+So D arrives about an hour after the hour ends, in every region. DF is usually there up to the run hour (our window
+ends there) but sometimes lags by a few hours. The negative minimum (−0.8 h) comes from one test run made with
+`--run-time 2026-11-28T18:00Z` at 17:14 UTC, so its window ended after the retrieval. We saw no revisions, neither
+within 48 h nor after two months. What we could not measure: DF over a full day (our runs cover 17 hours), and
+revisions of hours older than 48 h other than 28–30 Sep.
+_(Tuba)_
 
 #### Open-Meteo
 | Evidence | Result |
@@ -65,7 +102,17 @@ _(İrem)_
 
 #### EIA
 
-_(Tuba — how far back can we fetch? what outage loses data? how would we notice?)_
+EIA's hourly balancing-authority data (Form EIA-930) go back to 1 July 2015; our `START_DATE` is 2019-01-01, so every
+hour we use can be fetched again at any time. An outage of any length is recovered by the next run: it starts 48 h
+before the last landed D hour, and EIA's paging returns the whole gap in one run (the first incremental run filled
+two months; the missed-runs drill filled 3 hours). What an outage can lose is intermediate versions: if EIA corrects
+a value while we are down, we only ever see the corrected one (we observed no corrections, see above). If
+`data/raw/eia/` is lost, the next run falls back to a full fetch from `START_DATE`: slow, but nothing is lost.
+How we notice: a failed or rejected request makes `ingest.py` exit 1, so the runner stops and the run log names the
+step (credential drill); missed runs show as gaps and incomplete demand hours in `monitor.py`. A region that stops
+publishing does not fail a run (no new rows is allowed), so it shows only in freshness (`validate.py` WARN,
+`monitor.py` ALARM after 24 h).
+_(Tuba)_
 
 #### Open-Meteo
 The historical archive goes back to 1940, so an outage of any length can be recovered: the next run asks from the last landed hour, whatever its age. A very long outage is caught up in chunks of at most `OPEN_METEO_MAX_CATCHUP_DAYS` (3,650 days) per run. A stopped Open-Meteo feed would show in freshness from the run time and in completeness (`monitor.py`); a failed request makes `ingest.py` exit 1.
@@ -176,7 +223,13 @@ ALARM  every feed fresh relative to now             CISO D 2026-11-29T14:00Z, ER
 _(Esma — pasted output.)_
 
 ## 5. What can still go wrong
-
+**EIA / demand (Tuba):**
+- **The delay measurement covers 17 hours of runs**, not a full day, so DF may lag more at times of day we did not see.
+- **A correction older than 48 h is missed.** EIA says it corrects anomalous values over time; we saw none, but such
+  a correction would never reach our database unless we re-fetch history from `START_DATE`.
+- **The newest landed run decides the start**, as for Open-Meteo. If its D values were all NULL, the next run would
+  fall back to a full fetch from `START_DATE` (slow, but correct).
+- **A renamed or retired EIA respondent code** returns no rows without an error; only freshness would show it.
 
 **Open-Meteo / weather (İrem):**
 - **Provisional values younger than 8 days** may change in ways our 10-day overlap does not cover; we have not measured it.
