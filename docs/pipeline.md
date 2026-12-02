@@ -34,7 +34,7 @@ step refuses a missing file (`connect(create=False)` in `src/db.py`).
 |---|---|---|
 | Ingestion: where each run starts (EIA) | Per region: the newest hour with a demand (D) value in that region's newest landed run, minus the overlap (`START_DATE` if nothing has landed). Ends at the hour of `--run-time`. No catch-up limit. | Starting from the data, not the retrieval time, closes any gap: the first incremental run (28 Nov 17:12 UTC) requested 2026-09-28T23 … 2026-11-28T17 and filled 1 Oct–28 Nov (+8,408 demand rows) on its own. D decides the start, not DF, because DF can be published ahead of or behind D. EIA returns pages of 5,000 rows, so a gap of any length is fetched in one run; a window with no new rows yet is not an error. |
 | Ingestion: where each run starts (Open-Meteo) | Per location: the last hour with a value in the newest landed file, minus the overlap (`START_DATE` if nothing has landed). Ends on the day before `--run-time`. | Starting from the data, not the retrieval time, closes any gap: the first incremental run (27 Nov) requested 20 Sep–26 Nov and filled 1 Oct–26 Nov (+4,104 rows) on its own. The run-time day is never requested because the archive fills it with forecast values, including hours after the run time. |
-| Overlap (EIA) | 48 hours (`EIA_OVERLAP_HOURS` in `src/ingest.py`) | At retrieval the newest D hour was at most 1.4 h old and DF at most 5.2 h old, and no value changed after it first appeared (delay table below). 48 h covers that with a wide margin at no extra request: 48 h × 2 series is 96 rows per region, still one page. The guarded upsert (`>` on `retrieved_at`, `src/load_eia.py`) makes re-fetched hours update, never duplicate. |
+| Overlap (EIA) | 48 hours (`EIA_OVERLAP_HOURS` in `src/ingest.py`) | At retrieval the newest D hour was at most 1.7 h old and DF at most 7.4 h old; EIA revised 20 D values after they first appeared, the oldest 12.6 h after the hour (delay table below, 75 runs on Esma's laptop). 48 h covers both with a wide margin at no extra request: 48 h × 2 series is 96 rows per region, still one page. The guarded upsert (`>` on `retrieved_at`, `src/load_eia.py`) makes re-fetched hours update, never duplicate. |
 | Overlap (Open-Meteo) | 10 days (`OPEN_METEO_OVERLAP_DAYS` in `src/ingest.py`) | Values older than 8 days never changed between two retrievals, and the reanalysis (ERA5) lags ~6 days (delay table below). 10 days covers both with a margin; the cost is 240 extra hours per location per run. |
 | Loading | full reload of every raw file, every run | Simplest correct choice: the guarded upsert (next row) makes reloading idempotent, so there is no manifest to keep in step. Cost: about 280 files and 20 s per run today; the files grow by about 6 per run, so this stays cheap for months. |
 | Version rule | retrieved_at | Neither source has a version stamp, so the file's UTC retrieval time is used. Guarded upsert `WHERE excluded.retrieved_at > <table>.retrieved_at` (weather and location: `src/load_weather.py`). Shown in the "old file re-loaded" drill. |
@@ -53,6 +53,7 @@ version of each hour; the raw files keep every version we retrieved). Measured o
 |---|---|
 | Newest hour with a value at retrieval, 21 runs, 2026-11-28 17:12 … 2026-11-29 10:10 UTC | D: 1.2–1.4 h behind the retrieval in all three regions. DF: median 0.2 h; max 2.2 h (CISO), 4.2 h (ERCO), 5.2 h (NYIS). |
 | Same hour re-fetched by later runs (48 h overlap), 980–1,000 comparisons per region and series | 0 values changed; 0 hours went from NULL to a value. |
+| **Re-measured on the submitted machine** (Esma's laptop, 75 runs, 2026-11-28 17:17 … 2026-12-02 07:42 UTC) | D: 0.7–1.7 h behind the retrieval. DF: median 0.4 h, max 4.4 h (CISO), 6.4 h (ERCO), 7.4 h (NYIS). **Revisions: CISO D 18 values (oldest 12.6 h after the hour), ERCO D 1 and NYIS D 1 (2.4 h); DF none.** All inside the 48 h overlap. |
 | 28–30 Sep (49 hours) retrieved on 2026-10-10 and again on 2026-11-28 (`--since 2026-10-10`) | 0 of 294 values (49 h × 3 regions × 2 series) changed after two months. |
 
 ```text
@@ -83,6 +84,34 @@ ends there) but sometimes lags by a few hours. The negative minimum (−0.8 h) c
 within 48 h nor after two months. What we could not measure: DF over a full day (our runs cover 17 hours), and
 revisions of hours older than 48 h other than 28–30 Sep.
 
+Re-run on the submitted machine for the longer run log (`python src/eia_lateness.py`, 2026-12-02):
+
+```text
+75 EIA runs since 2026-11-28 (2026-11-28T17:17Z .. 2026-12-02T07:42Z)
+
+1) Lateness: hours from retrieval back to the newest hour with a value
+   region series  runs   min h  median h   max h
+   CISO   D         75     0.7       1.4     1.7
+   CISO   DF        75     0.3       0.4     4.4
+   ERCO   D         74     0.7       1.4     1.7
+   ERCO   DF        74     0.3       0.4     6.4
+   NYIS   D         74     0.7       1.4     1.7
+   NYIS   DF        74     0.3       0.4     7.4
+
+2) Do values change after they first appear? (same hour, consecutive runs)
+   region series  compared  changed  oldest change h  NULL->value
+   CISO   D           3626       18             12.6            0
+   CISO   DF          3672        0                -            0
+   ERCO   D           3577        1              2.4            0
+   ERCO   DF          3590        0                -            0
+   NYIS   D           3577        1              2.4            0
+   NYIS   DF          3569        0                -            0
+```
+
+Over four days EIA did revise recent actual demand: 20 values, all within 12.6 h of the hour, mostly in CISO. This is
+what the overlap is for: each revised hour was re-fetched by a later run and the guarded upsert stored the new value.
+A 1–2 h overlap (enough for the delay alone) would have missed most of them.
+
 #### Open-Meteo
 | Evidence | Result |
 |---|---|
@@ -100,7 +129,7 @@ EIA's hourly balancing-authority data (Form EIA-930) go back to 1 July 2015; our
 hour we use can be fetched again at any time. An outage of any length is recovered by the next run: it starts 48 h
 before the last landed D hour, and EIA's paging returns the whole gap in one run (the first incremental run filled
 two months; the missed-runs drill filled 3 hours). What an outage can lose is intermediate versions: if EIA corrects
-a value while we are down, we only ever see the corrected one (we observed no corrections, see above). If
+a value while we are down, we only ever see the corrected one (we observed corrections up to 12.6 h after the hour, see above, all inside the 48 h overlap). If
 `data/raw/eia/` is lost, the next run falls back to a full fetch from `START_DATE`: slow, but nothing is lost.
 How we notice: a failed or rejected request makes `ingest.py` exit 1, so the runner stops and the run log names the
 step (credential drill); missed runs show as gaps and incomplete demand hours in `monitor.py`. A region that stops
@@ -137,20 +166,24 @@ The historical archive goes back to 1940, so an outage of any length can be reco
   [`ops/run_pipeline.bat`](../ops/run_pipeline.bat), which runs the venv's Python with UTF-8 output and appends to
   `logs/pipeline.log`. `monitor.py` has its own hourly task at minute 41 ([`ops/run_monitor.bat`](../ops/run_monitor.bat)),
   so it still reports when the pipeline stops running.
-- **Started:** 2026-11-28 17:26 UTC. We started the schedule late (one day before the due date), so the run log covers
-  about one day, not the seven the brief asks for; see §4 The run log.
+- **Started:** 2026-11-28 17:26 UTC. We started the schedule late (one day before the due date); with the
+  instructor's permission the run log was extended and this evidence updated on 2026-12-02 (tag `m5-runlog`, no code
+  changes after `m5`).
 
 ### The run log
 
-`python ops/run_log_summary.py` (the SQL is in the script; scheduled runs are the ones at minute 26), on the day we
-tagged:
+`python ops/run_log_summary.py` (the SQL is in the script; scheduled runs are the ones at minute 26), on 2026-12-02
+(tag `m5-runlog`):
 
 ```text
-first run 2026-11-28T16:50Z | last run 2026-11-29T19:28Z | runs 35 (scheduled 24) | days 2 | failed runs 5
+first run 2026-11-28T16:50Z | last run 2026-12-02T07:42Z | runs 95 (scheduled 79) | days 5 | failed runs 20
 
 scheduled runs per day (UTC):
   2026-11-28    7 runs  0 failed
-  2026-11-29   17 runs  1 failed
+  2026-11-29   21 runs  1 failed
+  2026-11-30   24 runs  1 failed
+  2026-12-01   20 runs  6 failed
+  2026-12-02    7 runs  7 failed
 
 failed steps:
   2026-11-28T18:40Z  src/ingest.py    exit 1    AuthError: authentication failed (HTTP 403) for https://api.eia.gov/v2/electricity/rto/region-data/data/
@@ -158,16 +191,51 @@ failed steps:
   2026-11-28T18:48Z  src/clean.py     exit 1    ERROR: IntegrityError: drill: injected failure
   2026-11-28T18:50Z  src/load.py      exit 124  timeout after 5 s
   2026-11-29T01:26Z  src/ingest.py    exit 1    Open-Meteo: 2 files, 528 records - 1 FAILED
+  2026-11-30T01:26Z  src/ingest.py    exit 1    Open-Meteo: 2 files, 528 records - 1 FAILED
+  2026-12-01T00:26Z  src/ingest.py    exit 1    Open-Meteo: 0 files, 0 records - 3 FAILED
+  2026-12-01T01:26Z  src/ingest.py    exit 1    Open-Meteo: 1 files, 288 records - 2 FAILED
+  2026-12-01T15:40Z  src/ingest.py    exit 1    Open-Meteo: 3 files, 792 records - OK
+  2026-12-01T20:26Z  src/ingest.py    exit 1    Open-Meteo: 0 files, 0 records - 3 FAILED
+  ... (one row per hour, same message) ...
+  2026-12-02T06:26Z  src/ingest.py    exit 1    Open-Meteo: 0 files, 0 records - 3 FAILED
 ```
 
-Failures and causes: four are drills (the credential drill was run twice), one is real (01:26 UTC, one Open-Meteo
-request failed; the next run recovered it). Runs by hand (11) are tests and drills, plus the recovery run at 15:38 UTC
-started with `Start-ScheduledTask`.
+Seventy-nine scheduled runs over 3.6 days (2026-11-28 17:26 → 2026-12-02 06:26 UTC), on five UTC dates; not the
+seven days the brief asks for, because we started late. Failures and causes (20 runs):
 
-**Honest limit.** The log covers 2026-11-28 17:26 UTC to the day we tagged: two UTC days of scheduled runs, not the
-seven the brief requires, because we started the schedule late. The schedule keeps running; with the instructor's
-permission we will submit the longer run log by 2 December under the tag `m5-runlog`, changing only this evidence
-(run log summary and `monitor.py` output), not the code.
+- **Drills (4):** credential (run twice), step that fails, step that hangs.
+- **Open-Meteo requests failing (4 runs: 29 Nov, 30 Nov, 1 Dec 00:26 and 01:26 UTC):** some or all of the three
+  weather requests failed; each next run succeeded and re-fetched the hours.
+- **Internet outage (11 runs, 2026-12-01 20:26 → 2026-12-02 06:26 UTC):** the laptop lost its connection overnight.
+  Every scheduled run failed in `ingest.py` with exit 1 and stopped before `load.py`, so the database kept its last
+  good state. `monitor.py` reported it (below); once the connection was back, one run (2026-12-02 07:39 UTC,
+  `Start-ScheduledTask`) fetched the missing 12 hours and all checks except the drill gap returned to PASS.
+- **One run by hand (2026-12-01 15:40 UTC)** failed in `ingest.py` although Open-Meteo succeeded; the run log keeps only
+  a step's last output line, so the cause is in `logs/pipeline.log` (the EIA part of that run).
+
+Before and after the internet outage:
+
+```text
+monitor.py | now 2026-12-02T07:37Z
+ALARM  last fully successful run                    2026-12-01T19:26Z, 12.2 h ago (limit 3 h)
+ALARM  no gaps between runs over 7 days             2026-11-29T12:26Z -> 2026-11-29T15:38Z (3.2 h)
+ALARM  demand complete for every hour (calendar)    1 hours with < 3 regions: 2026-12-01T19:00Z (0)
+PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-27T08:00Z .. 2026-11-30T07:00Z
+PASS   every feed fresh relative to now             D <= 24 h, weather <= 72 h old
+
+2 PASS · 3 ALARM
+```
+
+```text
+monitor.py | now 2026-12-02T07:41Z
+PASS   last fully successful run                    2026-12-02T07:39Z, 0.0 h ago (limit 3 h)
+ALARM  no gaps between runs over 7 days             2026-11-29T12:26Z -> 2026-11-29T15:38Z (3.2 h)
+PASS   demand complete for every hour (calendar)    3 regions in all 72 hours 2026-11-28T20:00Z .. 2026-12-01T19:00Z
+PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-27T08:00Z .. 2026-11-30T07:00Z
+PASS   every feed fresh relative to now             D <= 24 h, weather <= 72 h old
+
+4 PASS · 1 ALARM
+```
 
 ### Missed runs
 
@@ -237,24 +305,27 @@ ALARM  every feed fresh relative to now             CISO D 2026-11-29T14:00Z, ER
 
 ### monitor.py on the day we tagged
 
+Output on 2026-12-02 (tag `m5-runlog`), after the recovery run:
+
 ```text
-monitor.py | now 2026-11-29T19:31Z
-PASS   last fully successful run                    2026-11-29T19:26Z, 0.1 h ago (limit 3 h)
+monitor.py | now 2026-12-02T07:41Z
+PASS   last fully successful run                    2026-12-02T07:39Z, 0.0 h ago (limit 3 h)
 ALARM  no gaps between runs over 7 days             2026-11-29T12:26Z -> 2026-11-29T15:38Z (3.2 h)
-PASS   demand complete for every hour (calendar)    3 regions in all 72 hours 2026-11-26T08:00Z .. 2026-11-29T07:00Z
-PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-24T20:00Z .. 2026-11-27T19:00Z
+PASS   demand complete for every hour (calendar)    3 regions in all 72 hours 2026-11-28T20:00Z .. 2026-12-01T19:00Z
+PASS   weather complete for every hour (calendar)   3 locations in all 72 hours 2026-11-27T08:00Z .. 2026-11-30T07:00Z
 PASS   every feed fresh relative to now             D <= 24 h, weather <= 72 h old
 
 4 PASS · 1 ALARM
 ```
 
-The one ALARM is the deliberate missed-run drill (12:26 → 15:38 UTC); it stays for seven days by design.
+The one ALARM is the deliberate missed-run drill (12:26 → 15:38 UTC on 29 Nov); it stays for seven days by design.
+The overnight outage did not create a gap, because failed runs are still runs; it showed as the last-success ALARM.
 
 ## 5. What can still go wrong
 **EIA / demand (Tuba):**
 - **The delay measurement covers 17 hours of runs**, not a full day, so DF may lag more at times of day we did not see.
-- **A correction older than 48 h is missed.** EIA says it corrects anomalous values over time; we saw none, but such
-  a correction would never reach our database unless we re-fetch history from `START_DATE`.
+- **A correction older than 48 h is missed.** EIA says it corrects anomalous values over time; the oldest correction we saw came 12.6 h after the hour, but
+  a correction older than 48 h would never reach our database unless we re-fetch history from `START_DATE`.
 - **The newest landed run decides the start**, as for Open-Meteo. If its D values were all NULL, the next run would
   fall back to a full fetch from `START_DATE` (slow, but correct).
 - **A renamed or retired EIA respondent code** returns no rows without an error; only freshness would show it.
@@ -274,5 +345,9 @@ The one ALARM is the deliberate missed-run drill (12:26 → 15:38 UTC); it stays
   that window are missed and show as a gap.
 - **Two copies of the schedule** (Esma, Tuba) fetch independently; their databases differ slightly and cannot be
   merged, so the report uses one of them.
-- **Thresholds come from one day of runs.** `DEMAND_LAG_HOURS = 12` and the volume factor 10 have not been tested
-  against a slow EIA week; they may need to change after more evidence.
+- **Open-Meteo fails around 01:00 UTC more often than at other hours** (29 Nov, 30 Nov, 1 Dec). Each time the next
+  run recovered; we have not found out why (possibly the archive's daily update).
+- **A run fails as a whole when one source fails.** During the outage EIA data could not be loaded either, because
+  `ingest.py` exits 1 and the runner stops; one source's outage delays the other.
+- **Thresholds come from a few days of runs.** `DEMAND_LAG_HOURS = 12` and the volume factor 10 have not been tested
+  against a slow EIA week (DF lagged up to 7.4 h); they may need to change after more evidence.
