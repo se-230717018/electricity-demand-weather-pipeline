@@ -167,13 +167,13 @@ The historical archive goes back to 1940, so an outage of any length can be reco
   `logs/pipeline.log`. `monitor.py` has its own hourly task at minute 41 ([`ops/run_monitor.bat`](../ops/run_monitor.bat)),
   so it still reports when the pipeline stops running.
 - **Started:** 2026-11-28 17:26 UTC. We started the schedule late (one day before the due date); with the
-  instructor's permission the run log was extended and this evidence updated on 2026-12-02 (tag `m5-runlog`, no code
+  instructor's permission the run log was extended and this evidence updated on 2026-12-02 (tag `m5b`, no code
   changes after `m5`).
 
 ### The run log
 
 `python ops/run_log_summary.py` (the SQL is in the script; scheduled runs are the ones at minute 26), on 2026-12-02
-(tag `m5-runlog`):
+(tag `m5b`):
 
 ```text
 first run 2026-11-28T16:50Z | last run 2026-12-02T07:42Z | runs 95 (scheduled 79) | days 5 | failed runs 20
@@ -305,7 +305,7 @@ ALARM  every feed fresh relative to now             CISO D 2026-11-29T14:00Z, ER
 
 ### monitor.py on the day we tagged
 
-Output on 2026-12-02 (tag `m5-runlog`), after the recovery run:
+Output on 2026-12-02 (tag `m5b`), after the recovery run:
 
 ```text
 monitor.py | now 2026-12-02T07:41Z
