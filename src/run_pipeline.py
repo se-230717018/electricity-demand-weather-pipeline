@@ -1,4 +1,4 @@
-"""Run the whole pipeline once: ingest -> load -> clean -> validate (Milestone M5).
+"""Run the whole pipeline once: ingest -> load -> clean -> build_serving -> validate (M5, M6).
 
 Each step runs as its own process. The runner stops at the first step that fails and
 exits with that step's code, so a scheduler (Task Scheduler / cron) sees the failure.
@@ -34,6 +34,7 @@ STEPS = [
     ("src/ingest.py", 1800, True),
     ("src/load.py", 1800, False),
     ("src/clean.py", 1800, False),
+    ("src/build_serving.py", 1800, False),   # M6: serving layer, after cleaning and before validation
     ("src/validate.py", 600, True),
 ]
 # Drill hook, off by default: PIPELINE_TIMEOUT_SECONDS=5 gives every step a 5-second timeout,

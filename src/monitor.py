@@ -20,7 +20,6 @@ DB_PATH = ROOT / "data" / "grid.db"
 TIME_FMT = "%Y-%m-%dT%H:%MZ"
 
 # Thresholds. Each one with its reason (docs/pipeline.md, section 2).
-STEPS_PER_FULL_RUN = 4        # ingest, load, clean, validate: a run counts as a success only if all four exit 0
 LAST_SUCCESS_MAX_HOURS = 3    # the schedule is hourly: two missed runs plus one hour for a slow run
 GAP_MAX_HOURS = 2.5           # one missed hourly run gives a 2 h gap and is tolerated; two or more raise an ALARM
 GAP_LOOKBACK_DAYS = 7         # the evidence window M5 asks for (seven days of runs)
@@ -37,7 +36,8 @@ LAST_SUCCESS_SQL = """
 SELECT MAX(run_time) FROM (
     SELECT run_id, run_time FROM pipeline_run
     GROUP BY run_id
-    HAVING COUNT(*) = ? AND MAX(exit_code) = 0 AND SUM(step = 'src/ingest.py') = 1)
+    -- a full run: it fetched (ingest) and got as far as validate, and every step exited 0 (M6 added a step)
+    HAVING MAX(exit_code) = 0 AND SUM(step = 'src/ingest.py') = 1 AND SUM(step = 'src/validate.py') = 1)
 """
 GAPS_SQL = """
 WITH runs AS (SELECT DISTINCT run_time FROM pipeline_run WHERE run_time >= ? AND run_time <= ?)
@@ -121,7 +121,7 @@ def check_run_log(now: datetime) -> None:
         return
     con = open_ro(LOG_DB)
     try:
-        last = con.execute(LAST_SUCCESS_SQL, (STEPS_PER_FULL_RUN,)).fetchone()[0]
+        last = con.execute(LAST_SUCCESS_SQL).fetchone()[0]
         if last is None:
             report("last fully successful run", False, "no run with all steps at exit code 0")
         else:
