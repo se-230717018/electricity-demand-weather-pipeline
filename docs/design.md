@@ -144,16 +144,37 @@ _(Tuba — everything in this section comes from `python src/measure.py`.)_
 
 ## 5. Validation
 
-_(Esma — after the drills.)_
+The serving checks run in `validate.py`, right after `build_serving.py` (same run, same exit code). Each STOP check was
+shown to fail by a drill switch in `build_serving.py`, off by default: `SERVING_DRILL=<name>` builds a wrong serving
+layer on purpose (`$env:SERVING_DRILL = "between_join"`, then `python src/run_pipeline.py --skip-ingest`, then
+`Remove-Item Env:SERVING_DRILL`). Drills run on Esma's laptop on 2026-12-11, 20:31–20:54 UTC; a normal run afterwards
+rebuilt the correct layer.
 
 | Check | Level | What it caught when we broke the build on purpose | Runner exit code |
 |---|---|---|---|
-| Every cleaned D and DF row accounted for | STOP | | |
-| Each region-hour exactly once | STOP | | |
-| No fact without its date and region | STOP | | |
-| Additive parts agree with the core (MAPE) | STOP | | |
-| At most 2% of region-days fail coverage | WARN | | |
+| Every cleaned D and DF row accounted for (`SUM(has_actual)` = D rows in `demand_clean`, same for DF) | STOP | `drop_flagged` (the quality filter as a `WHERE`, flagged hours dropped): `D 206,188 = 208,928; DF 205,814 = 208,550` | 1 (validate.py) |
+| Each region-hour exactly once (no duplicate `(region_key, period_utc)`; day table holds every hour once) | STOP | `between_join` (weather matched to the hour and the next hour, as a `BETWEEN` would): `208869 duplicated region-hours`; the count check also failed (`D 417,793 = 208,928`) | 1 |
+| No fact without its date and region (every `date_key` in `dim_date`, every `region_key` in `dim_region`) | STOP | `short_calendar` (calendar ends one day early): `44 hourly and 3 daily rows without a dim_date / dim_region row`. Every row count passed in this drill: only this check saw the error. | 1 |
+| Additive parts agree with the core (CISO: `SUM(ape_sum) / SUM(pair_hours)` from `fact_region_day` vs the MAPE computed from `demand_clean`) | STOP | `ok_only_day` (a stricter filter in the daily table only): `5.245308 vs core 5.220084`. Also failed in `drop_flagged` (`5.250541`) and `between_join` (`5.219544`). | 1 |
+| At most 2% of region-days fail coverage (`is_valid_day = 0`) | WARN | In `drop_flagged`: `329 of 8,709 region-days not valid (3.78%)`; normally 33 (0.38%). | — (WARN does not fail the run) |
+
+Why more than a row count: in `short_calendar` every count was right and only the dimension check failed; in
+`between_join` the count doubled, but only the duplicate check names the cause.
+
+There is no type 2 dimension, so the "one current version per entity" check does not apply (§3).
 
 ## 6. What this design doesn't handle
 
-_(Esma)_
+- **Questions at the weather grid point, not the region.** Temperature is one city per region (§3); a question about
+  inland Texas or California heat cannot be answered without new locations, and `fact_region_hour` would then need a
+  location dimension (one more grain, a separate fact table).
+- **Local-hour questions across regions at the same instant.** `local_hour` and `date_key` are each region's own clock;
+  comparing regions "at 17:00" compares different UTC hours. A UTC-instant question uses `period_utc` instead.
+- **State holidays and events.** `dim_date` knows US federal holidays only; a Texas or California holiday, or a storm
+  such as Uri, is not in the calendar and would be a new column.
+- **A stricter quality filter at the daily grain.** The daily sums use the M4 filter; an `ok`-only MAPE by day needs the
+  hourly table (`WHERE demand_flag = 'ok' AND forecast_flag = 'ok'`), which is slower.
+- **Weather forecasts.** The facts hold observed weather; M7's fair comparison with EIA needs forecasts made a day
+  ahead, which the serving layer does not have (M4 §8).
+- **Full rebuild every run.** About 209,000 hourly rows rebuild in seconds today; if the data grew 100×, we would first
+  rebuild only the days the latest load touched, with a check that the result equals a full rebuild.
