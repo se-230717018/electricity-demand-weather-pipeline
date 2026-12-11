@@ -8,6 +8,8 @@ do not stop the pipeline. Run from the repository root after clean.py:
     python src/validate.py --run-time 2026-11-20T08:10Z     # the pipeline's clock (run_pipeline.py passes it)
     python src/validate.py <db_path>                        # checks another copy (used by validate_selftest.py)
 
+M6: STOP checks that the serving layer agrees with the core (reconciliation, each record once, no fact
+without its dimension row, additive parts agree) and a coverage WARN.
 M5: freshness is measured from the run time, not from the newest row; a volume check compares the rows
 delivered by the newest retrieval with earlier runs (history kept in data/pipeline_log.db).
 """
@@ -33,6 +35,8 @@ KNOWN_FORECAST_MISMATCH = 1 # CISO 2025-07-31T21Z, documented in M3/M4; WARN onl
 VOLUME_HISTORY_RUNS = 48    # compare with the median of the last 48 recorded runs (about two days)
 VOLUME_FACTOR = 10          # ten times the usual volume is a WARN, as is zero
 TIME_FMT = "%Y-%m-%dT%H:%MZ"
+INVALID_DAY_WARN_SHARE = 0.02  # M6: more than 2% of region-days failing the coverage rule is unusual (now well below)
+AGREE_TOLERANCE = 1e-9        # M6: relative difference allowed between serving and core means (float rounding)
 
 # Flags whose cleaned value must be NULL (untrusted). Same lists as sql/clean_schema.sql.
 DEMAND_NULL_FLAGS = ("missing_not_reported", "invalid_nonpositive", "invalid_dropout", "stuck_value")
@@ -87,6 +91,43 @@ SQL = {
               JOIN map_series_type mf ON mf.type_key = f.type_key AND mf.role = 'forecast'
               WHERE f.region_key = a.region_key AND f.period_utc = a.period_utc)
         GROUP BY r.respondent ORDER BY 1""",
+    # M6 serving-layer checks
+    "serving_tables": """
+        SELECT COUNT(*) FROM sqlite_master
+        WHERE type = 'table' AND name IN ('dim_region', 'dim_date', 'fact_region_hour', 'fact_region_day')""",
+    "serving_reconcile": """
+        SELECT (SELECT COALESCE(SUM(has_actual), 0) FROM fact_region_hour),
+               (SELECT COUNT(*) FROM demand_clean d JOIN map_series_type m ON m.type_key = d.type_key
+                WHERE m.role = 'actual'),
+               (SELECT COALESCE(SUM(has_forecast), 0) FROM fact_region_hour),
+               (SELECT COUNT(*) FROM demand_clean d JOIN map_series_type m ON m.type_key = d.type_key
+                WHERE m.role = 'forecast')""",
+    "serving_duplicates": """
+        SELECT COUNT(*) FROM (SELECT region_key, period_utc FROM fact_region_hour
+                              GROUP BY region_key, period_utc HAVING COUNT(*) > 1)""",
+    "serving_day_hours": """
+        SELECT (SELECT COALESCE(SUM(hours_present), 0) FROM fact_region_day),
+               (SELECT COUNT(*) FROM fact_region_hour)""",
+    "serving_orphans": """
+        SELECT (SELECT COUNT(*) FROM fact_region_hour f
+                WHERE NOT EXISTS (SELECT 1 FROM dim_date d WHERE d.date_key = f.date_key)
+                   OR NOT EXISTS (SELECT 1 FROM dim_region r WHERE r.region_key = f.region_key)),
+               (SELECT COUNT(*) FROM fact_region_day f
+                WHERE NOT EXISTS (SELECT 1 FROM dim_date d WHERE d.date_key = f.date_key)
+                   OR NOT EXISTS (SELECT 1 FROM dim_region r WHERE r.region_key = f.region_key))""",
+    "serving_mape_region": """
+        SELECT r.region_key, r.respondent, SUM(f.ape_sum) / SUM(f.pair_hours)
+        FROM fact_region_day f JOIN dim_region r ON r.region_key = f.region_key
+        WHERE r.region_key = (SELECT MIN(region_key) FROM dim_region)""",
+    "core_mape_region": """
+        SELECT AVG(ABS(fc - ac) / ac * 100) FROM (
+            SELECT MAX(CASE WHEN m.role = 'actual' THEN d.value_mwh END) AS ac,
+                   MAX(CASE WHEN m.role = 'forecast' THEN d.value_mwh END) AS fc
+            FROM demand_clean d JOIN map_series_type m ON m.type_key = d.type_key
+            WHERE d.region_key = ?
+            GROUP BY d.period_utc)
+        WHERE ac > 0 AND fc IS NOT NULL""",
+    "serving_invalid_days": "SELECT COUNT(*), COALESCE(SUM(is_valid_day = 0), 0) FROM fact_region_day",
     "newest_batch_demand": "SELECT COUNT(*) FROM demand WHERE retrieved_at = (SELECT MAX(retrieved_at) FROM demand)",
     "newest_batch_weather": "SELECT COUNT(*) FROM weather WHERE retrieved_at = (SELECT MAX(retrieved_at) FROM weather)",
     "unmapped_locations": "SELECT COUNT(*) FROM location WHERE location_key NOT IN "
@@ -233,6 +274,31 @@ def run_checks(db_path=DB_PATH, run_time=None, record_volume=False):
             n = one(con, "flag_count", (flag,))
             check("WARN", f"no new {flag} flags in demand_clean", n <= known,
                   f"{n} rows ({known} known and documented)")
+
+        # M6: serving layer (built by build_serving.py). STOP checks unless stated.
+        if one(con, "serving_tables") < 4:
+            check("STOP", "serving layer exists", False, "dim_region, dim_date, fact_region_hour, fact_region_day missing")
+        else:
+            got_d, want_d, got_f, want_f = con.execute(SQL["serving_reconcile"]).fetchone()
+            check("STOP", "serving: every cleaned D and DF row accounted for", got_d == want_d and got_f == want_f,
+                  f"D {got_d:,} = {want_d:,}; DF {got_f:,} = {want_f:,}")
+            dups = one(con, "serving_duplicates")
+            day_hours, hour_rows = con.execute(SQL["serving_day_hours"]).fetchone()
+            check("STOP", "serving: each region-hour exactly once", dups == 0 and day_hours == hour_rows,
+                  f"{dups} duplicated region-hours; day table holds {day_hours:,} of {hour_rows:,} hours")
+            orphan_h, orphan_d = con.execute(SQL["serving_orphans"]).fetchone()
+            check("STOP", "serving: no fact without its date and region", orphan_h == 0 and orphan_d == 0,
+                  f"{orphan_h} hourly and {orphan_d} daily rows without a dim_date / dim_region row")
+            region_key, name, served = con.execute(SQL["serving_mape_region"]).fetchone()
+            core = one(con, "core_mape_region", (region_key,))
+            agree = served is not None and core is not None and abs(served - core) <= AGREE_TOLERANCE * abs(core)
+            check("STOP", "serving: additive parts agree with the core (MAPE)", agree,
+                  f"{name}: SUM(ape_sum)/SUM(pair_hours) {served if served is None else round(served, 6)} "
+                  f"vs core {core if core is None else round(core, 6)}")
+            days, invalid = con.execute(SQL["serving_invalid_days"]).fetchone()
+            share = invalid / days if days else 0
+            check("WARN", f"serving: at most {INVALID_DAY_WARN_SHARE:.0%} of region-days fail coverage",
+                  share <= INVALID_DAY_WARN_SHARE, f"{invalid:,} of {days:,} region-days not valid ({share:.2%})")
 
         # WARN 12 (M5): volume - rows delivered by the newest retrieval, compared with earlier runs.
         volumes = {"demand": one(con, "newest_batch_demand"), "weather": one(con, "newest_batch_weather")}
