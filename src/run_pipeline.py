@@ -35,6 +35,8 @@ STEPS = [
     ("src/load.py", 1800, False),
     ("src/clean.py", 1800, False),
     ("src/build_serving.py", 1800, False),   # M6: serving layer, after cleaning and before validation
+    ("src/build_training.py", 1800, False),   # M7: training table, after the serving layer
+    ("src/validate_training.py", 600, False), # M7: STOP checks on the training table
     ("src/validate.py", 600, True),
 ]
 # Drill hook, off by default: PIPELINE_TIMEOUT_SECONDS=5 gives every step a 5-second timeout,

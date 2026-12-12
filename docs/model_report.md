@@ -1,0 +1,120 @@
+# Model Report — Electricity Demand and Weather Pipeline
+
+Every number in this report comes from `src/build_training.py`, `src/validate_training.py` and the model card
+`models/<name>.json` written by `src/train_model.py`.
+
+## 1. The problem card
+
+| Row | Answer |
+|---|---|
+| Unit | One region (NYIS, ERCO, CISO) × one local calendar day D. |
+| Target | Mean hourly trusted actual demand (D, MWh) of day D, over the hours where both D and EIA's day-ahead forecast (DF) are trusted. A day counts only with ≥ 20 such hours (the M4 coverage rule, `fact_region_day.is_valid_day`). A mean, not a sum, so 23-, 24- and 25-hour days (DST) and 20-hour days are comparable. |
+| Prediction time and horizon | D−1 at 10:00, the region's local clock: the moment a day-ahead forecast is useful for next-day planning. Horizon: the whole of the next local day. |
+| Known at that time | Demand up to and including D−2 (D−1 is still running at 10:00, and EIA data arrives late). Weather observed up to D−2. The calendar of D (weekday, month, season, US federal holiday, working day). **Not known:** D's own demand and D's own weather; we do not store weather forecasts. |
+| Decision it serves | A grid operator's next-day plan: how much generation to commit for D. The question is whether our weather and calendar features add anything to the forecast EIA already publishes. |
+| Cost of errors | Not symmetric. Under-forecasting is worse: the shortfall has to be met by expensive fast-start plants or imports, and in the worst case by load shedding. Over-forecasting costs unused reserve, which is cheaper. We still report a symmetric metric (section 4) and state the bias separately. |
+| Baselines to beat | (1) **Level:** the training mean per region × weekday × month. (2) **Persistence:** the same weekday a week earlier (`lag7_mwh`). (3) **Domain:** EIA's own day-ahead forecast (`eia_df_mwh`), the forecast an operator actually has. |
+
+The target is not rare: every valid region-day is one prediction (8,443 rows, section 2). Neighbouring days are
+not independent, because demand moves in multi-day weather spells. That is why the uncertainty in section 9
+resamples whole blocks of days, not single rows.
+
+## 2. The training table
+
+**Step:** `src/build_training.py`, in `run_pipeline.py` after `build_serving.py` and before validation, followed by
+`src/validate_training.py`. It reads only the serving layer (`fact_region_hour`, `dim_date`, `dim_region`).
+One transaction: `BEGIN`, drop, recreate, insert, `COMMIT`; on any error `ROLLBACK`, and the previous table is kept.
+Every value reaches SQL through a named placeholder (`:min_hours`, `:prediction_hour`).
+
+**Grain:** one row per region per target local day D (written in the `CREATE TABLE` comment).
+
+| | |
+|---|---|
+| Rows | 8,443 |
+| Target days | 2019-01-08 .. 2026-09-30 |
+| Valid region-days in the serving layer | 8,465 |
+| Dropped | 22, because D−2, D−7 or D−2's weather did not have ≥ 20 trusted hours (the first week of the data, and days next to gaps) |
+
+**Features as of the prediction time.** "Two days ago" and "a week ago" come from the calendar
+(`date(target_day, '-2 day')`), not from the previous row, so a missing day can never shift a lag.
+Every lagged feature stores the day it came from (`lag2_day`, `lag7_day`, `weather_day`).
+
+**STOP checks** (`src/validate_training.py`; exit 1 stops the pipeline):
+
+| Check | Rule |
+|---|---|
+| Not empty | `training_day` has rows |
+| Valid unit | every row is a region-day with `is_valid_day = 1` in `fact_region_day` |
+| Lag 2 | `lag2_day = date(target_day, '-2 day')` |
+| Lag 7 | `lag7_day = date(target_day, '-7 day')` |
+| Weather | `weather_day = date(target_day, '-2 day')` |
+| Prediction time | no feature day on or after D−1 (`date(prediction_time_local)`) |
+| One row per unit | no duplicate (region, target day) |
+
+**Failure drill.** We broke the step on purpose: a copy of `build_training.py` took "yesterday" (D−1) instead of
+D−2 for the demand lag, the most natural leak in a day-ahead problem. The broken step itself did not notice:
+
+```
+training_day: 8443 rows, 2019-01-08 .. 2026-09-30 (8465 valid region-days, 22 without complete D-2 / D-7 / weather)
+exit 0
+```
+
+The STOP checks caught it on every row:
+
+```
+  STOP (8443 bad) lag2_day = target_day - 2 days
+  STOP (8443 bad) no feature day after the prediction time (D-1 10:00)
+STOP: training_day failed 2 check(s): lag2_day = target_day - 2 days; no feature day after the prediction time (D-1 10:00)
+exit 1
+```
+
+After restoring the step, all 7 checks passed (exit 0) and the drill copy was deleted.
+
+## 3. Leakage audit
+
+| Feature | Comes from (table, column) | Becomes known at | Known by the prediction time (D−1 10:00)? | Fitted on |
+|---|---|---|---|---|
+| `lag2_mwh` | `fact_region_hour.demand_mwh`, day D−2 | end of D−2, plus EIA's publication delay | **Almost.** D−2 has ended 10 h before the prediction, and EIA's delay is normally shorter (`docs/pipeline.md`). But the table uses the value as it exists now, after any revision, not the value that had arrived at D−1 10:00. | not fitted (mean of one day's hours) |
+| `lag7_mwh` | `fact_region_hour.demand_mwh`, day D−7 | end of D−7 | Yes, 6 days before the prediction | not fitted |
+| `temp_mean_lag2`, `temp_max_lag2` | `fact_region_hour.temperature_c`, day D−2 | end of D−2, then Open-Meteo's archive delay | **Almost.** Open-Meteo fills its last few days with model forecasts and replaces them with reanalysis later (M5). At D−1 10:00 the D−2 value would have been a preliminary one; the table holds the final one. The difference is small for a daily mean. | not fitted |
+| `weekday`, `month`, `season` | `dim_date`, day D | known in advance | Yes | not fitted (calendar rule) |
+| `is_holiday`, `is_working_day` | `dim_date` (US federal holiday calendar), day D | known in advance | Yes | not fitted (fixed calendar) |
+| `region` | `dim_region.respondent` | fixed | Yes | encoder: training rows (inside the Pipeline) |
+| Coverage rule (≥ 20 hours) | `build_training.py` `MIN_HOURS` | fixed in M4, before any model | Yes | not fitted; a rule from M4, not tuned on the test set |
+| Level baseline (mean per region × weekday × month) | `training_day.target_mwh` | — | Yes, if fitted on training rows | **training rows only** (`train_model.py`) |
+| Scaler / encoder / imputer | — | — | Yes, if fitted on training rows | **training rows only** (inside the Pipeline) |
+
+**Features removed, and why:**
+
+| Removed | Why |
+|---|---|
+| Temperature, humidity, precipitation of D | Not known at D−1 10:00. Using the observed weather of D would give the model "perfect knowledge" of tomorrow's weather, which no operator has. Our pipeline stores observed weather, not forecasts. This is the biggest leak in the problem, and the reason the model may not beat EIA (section 7). |
+| Demand of D−1 (`lag1`) | D−1 is still running at 10:00, and its last hours have not arrived from EIA. The failure drill (section 2) shows the STOP check that keeps it out. |
+| `eia_df_mwh` as a feature | EIA's forecast of D is used as a **baseline only**. Feeding it into the model would turn the question "can weather and calendar beat EIA?" into "can we correct EIA?", a different question. |
+
+## 4. Baselines and evaluation design
+<Esma: baselines; split and why; development scheme; final test set; metric and why>
+
+## 5. Models and tuning
+<Esma: each model as a pipeline; each setting, the grid, how it was chosen; nested or not>
+
+## 6. Diagnosis
+| Model | Training error | Test error |
+|---|---|---|
+
+<Esma: which of the three problems, with evidence>
+
+## 7. The ceiling
+<Tuba: estimate or argument; the results read against it>
+
+## 8. Results
+<Tuba: one table, every model and baseline, the same metric, the final test set>
+
+## 9. Uncertainty
+<Tuba: paired interval of the difference, best model vs best baseline, resampling blocks of days>
+
+## 10. The model card
+<Tuba: link to models/<name>.json and its most important fields>
+
+## 11. What would change the answer
+<Tuba: which data, question or size would make a better model possible, and what we would do first>
