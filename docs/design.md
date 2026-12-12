@@ -13,12 +13,60 @@ against the core tables, the rules it repeats (filter · clock · coverage · ca
 
 | # | Question | Asked how often, by whom | Rules the core query repeats |
 |---|---|---|---|
-| Q1 | | | |
-| Q2 | | | |
-| Q3 | | | |
-| Q4 | | | |
-| Q5 | | | |
+Four questions come from the M4 report; Q5 is the M7 question. Every core query repeats the same rules: the quality
+filter, the UTC → local clock (done in Python, because SQL cannot apply daylight saving time), and, for daily questions,
+the coverage rule and the calendar.
 
+| # | Question | Asked how often, by whom | Rules the core query repeats |
+|---|---|---|---|
+| Q1 | At what local hour does demand peak in each region, and how does that change by month? | Once per report (M4 §5, M8); would be a dashboard chart | filter · clock |
+| Q2 | How much lower is demand on a holiday than on the same weekday in the same month? | Once per report (M4 §5) | filter · clock · coverage · calendar |
+| Q3 | How does hourly demand depend on the temperature of the region's city? | Once per report (M4 §6); again whenever a feature is designed for M7 | filter (demand and temperature) · clock · history (region → city) |
+| Q4 | How accurate is EIA's day-ahead forecast in each region, and is it worse on hot days? | Every report (M4 §3, §7, M8); a monitoring number after each run | filter (D and DF) · clock · coverage · calendar (season) · history |
+| Q5 (M7) | Can weather and calendar features predict next-day demand better than EIA's day-ahead forecast? | Every pipeline run that rebuilds the M7 training table | all five: filter · clock · coverage · calendar · history |
+
+**Core queries** (against the M2/M3 tables; the local-time step that follows each one is Python):
+
+```sql
+-- Q1, Q2: trusted actual demand per region and UTC hour
+SELECT r.respondent, d.period_utc, d.value_mwh
+FROM demand_clean d
+JOIN region r      ON r.region_key = d.region_key
+JOIN series_type s ON s.type_key   = d.type_key
+WHERE s.type_code = 'D' AND d.value_mwh IS NOT NULL;
+-- then in Python: tz_convert per region → local hour, local date, month;
+-- Q2 also: keep days with ≥ 20 hours, mark US holidays, compare with the same weekday in the same month
+```
+
+```sql
+-- Q3: demand and the temperature of the region's city, same UTC hour
+SELECT r.respondent, d.period_utc, d.value_mwh, w.temperature_c
+FROM demand_clean d
+JOIN region r               ON r.region_key   = d.region_key
+JOIN series_type s          ON s.type_key     = d.type_key
+JOIN map_region_location m  ON m.region_key   = d.region_key
+JOIN weather_clean w        ON w.location_key = m.location_key AND w.observed_at = d.period_utc
+WHERE s.type_code = 'D' AND d.value_mwh IS NOT NULL AND w.temperature_c IS NOT NULL;
+-- then in Python: local hour (the relationship is much stronger at a fixed hour, M4 F-09)
+```
+
+```sql
+-- Q4: actual and forecast in the same hour, both trusted
+SELECT r.respondent, a.period_utc, a.value_mwh AS actual, f.value_mwh AS forecast
+FROM demand_clean a
+JOIN demand_clean f       ON f.region_key = a.region_key AND f.period_utc = a.period_utc
+JOIN map_series_type ma   ON ma.type_key = a.type_key AND ma.role = 'actual'
+JOIN map_series_type mf   ON mf.type_key = f.type_key AND mf.role = 'forecast'
+JOIN region r             ON r.region_key = a.region_key
+WHERE a.value_mwh IS NOT NULL AND f.value_mwh IS NOT NULL;
+-- then in Python: APE per hour, local date, days with ≥ 20 paired hours, daily MAPE,
+-- join the Q3 temperature, hottest 10% of summer days per region
+```
+
+Q5 needs everything Q3 and Q4 need, per region and local day, every time the training table is rebuilt. Three of the five
+questions repeat all of the filter, clock and coverage rules, and three group by calendar attributes the core tables do not
+carry (holiday, working day, season): this is why the rules moved into `build_serving.py` and why the serving layer has a
+`dim_date` (§2).
 ## 2. The design
 
 ```mermaid
@@ -113,12 +161,38 @@ Paste the query and its result.)_
 
 #### Open-Meteo (locations)
 
-_(İrem — query over the raw Open-Meteo files: have the returned latitude, longitude or elevation ever changed between
-retrievals? Paste the query and its result.)_
+The raw files are JSON, so the check reads them in Python (no database involved): every distinct
+(latitude, longitude, elevation, UTC offset) that Open-Meteo returned for each location, over all retrievals.
+
+```python
+import json, pathlib, collections
+seen = collections.defaultdict(set)
+files = sorted(pathlib.Path("data/raw/open_meteo").glob("*.json"))
+for p in files:
+    ts, code = p.stem.split("_", 1)
+    b = json.loads(p.read_text(encoding="utf-8"))
+    seen[code].add((b.get("latitude"), b.get("longitude"), b.get("elevation"), b.get("utc_offset_seconds")))
+print(f"{len(files)} raw files, {files[0].stem[:16]} .. {files[-1].stem[:16]}")
+for code in sorted(seen):
+    print(code, "distinct (lat, lon, elevation, utc_offset):", sorted(seen[code]))
+```
+
+```
+12 raw files, 20261008T093927Z .. 20261127T181404Z
+CISO distinct (lat, lon, elevation, utc_offset): [(34.059753, -118.2375, 87.0, 0)]
+ERCO distinct (lat, lon, elevation, utc_offset): [(29.771528, -95.33099, 20.0, 0)]
+NYIS distinct (lat, lon, elevation, utc_offset): [(40.738136, -74.04254, 27.0, 0)]
+```
+
+**Result:** one distinct value per location: nothing has changed across the retrievals on this machine (4 retrieval
+times, 8 Oct – 27 Nov 2026). The returned coordinates differ from the requested ones (grid snapping, M1), but they are
+stable, so `latitude`, `longitude` and `elevation` stay **type 1**. _(Re-run on the scheduled machine before tagging and
+replace the output above: it holds more retrievals.)_
 
 ### Changes of identity
+**Locations (İrem):** none. The three locations (NYIS → New York, ERCO → Houston, CISO → Los Angeles) have kept their code, their region and their returned grid cell in every retrieval, and the requested coordinates in `OPENMETEO_LOCATIONS` have not changed since M1. If we ever chose a different city for a region, it would be a **new entity**, not a new version: its temperatures are a different series, so comparing before with after would mislead. We would add a new `location` row and a new row in `data/mappings/region_location.csv`, and rebuild the serving layer from the new mapping; the break would be marked by the mapping's `decided_at` date.
 
-_(Tuba / İrem — any region or location that moved, merged or was replaced; if none, say so.)_
+**Regions (Tuba):** _(…)_
 
 ## 4. Physical design
 
