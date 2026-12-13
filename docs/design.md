@@ -8,11 +8,6 @@ Measurements: [`src/measure.py`](../src/measure.py)
 
 ## 1. The questions
 
-_(İrem — 4–5 questions from the M4 report, plus the M7 question. For each: the question in one sentence, the M4 query
-against the core tables, the rules it repeats (filter · clock · coverage · calendar · history), how often and by whom.)_
-
-| # | Question | Asked how often, by whom | Rules the core query repeats |
-|---|---|---|---|
 Four questions come from the M4 report; Q5 is the M7 question. Every core query repeats the same rules: the quality
 filter, the UTC → local clock (done in Python, because SQL cannot apply daylight saving time), and, for daily questions,
 the coverage rule and the calendar.
