@@ -89,6 +89,19 @@ WHERE t.pair_n  >= :min_hours
 
 PARAMS = {"min_hours": MIN_HOURS, "prediction_hour": PREDICTION_HOUR}
 
+PER_REGION_SQL = "SELECT respondent, COUNT(*) FROM training_day GROUP BY respondent ORDER BY respondent"
+# Valid region-days of the serving layer that did not become a training row (printed, so the report can cite them).
+DROPPED_SQL = """
+SELECT r.respondent, d.local_date
+FROM fact_region_day f
+JOIN dim_date d   ON d.date_key = f.date_key
+JOIN dim_region r ON r.region_key = f.region_key
+WHERE f.is_valid_day = 1
+  AND NOT EXISTS (SELECT 1 FROM training_day t
+                  WHERE t.region_key = f.region_key AND t.target_date_key = f.date_key)
+ORDER BY r.respondent, d.local_date
+"""
+
 
 def build(con: sqlite3.Connection) -> dict:
     candidates = con.execute(
@@ -102,12 +115,15 @@ def build(con: sqlite3.Connection) -> dict:
             "SELECT COUNT(*), MIN(target_day), MAX(target_day) FROM training_day").fetchone()
         if rows == 0:
             raise RuntimeError("training_day is empty")
+        per_region = con.execute(PER_REGION_SQL).fetchall()
+        dropped_days = con.execute(DROPPED_SQL).fetchall()
         con.execute("COMMIT")
     except Exception:
         con.execute("ROLLBACK")   # the previous training_day stays as it was
         raise
     return {"rows": rows, "first": first, "last": last,
-            "valid_days": candidates, "dropped": candidates - rows}
+            "valid_days": candidates, "dropped": candidates - rows,
+            "per_region": per_region, "dropped_days": dropped_days}
 
 
 def main() -> int:
@@ -120,6 +136,13 @@ def main() -> int:
         return 1
     finally:
         con.close()
+    print("rows per region: " + " · ".join(f"{code} {n:,}" for code, n in s["per_region"]))
+    by_region = {}
+    for code, day in s["dropped_days"]:
+        by_region.setdefault(code, []).append(day)
+    for code, days in by_region.items():
+        print(f"dropped {code}: {', '.join(days)}")
+    # last line: run_pipeline.py logs it as the step's detail
     print(f"training_day: {s['rows']} rows, {s['first']} .. {s['last']} "
           f"({s['valid_days']} valid region-days, {s['dropped']} without complete D-2 / D-7 / weather)")
     return 0

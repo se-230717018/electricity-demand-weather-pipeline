@@ -35,6 +35,8 @@ Every value reaches SQL through a named placeholder (`:min_hours`, `:prediction_
 | Valid region-days in the serving layer | 8,465 |
 | Dropped | 22. Twenty are the first days of the data (1–7 Jan 2019, no D−7 yet; NYIS 3 Jan was not a valid day). Two are NYIS days (2026-02-11, 2026-02-16) whose D−2 or D−7 had fewer than 20 trusted hours. |
 
+The row counts and the dropped days are printed by `python src/build_training.py` on every run.
+
 **Features as of the prediction time.** "Two days ago" and "a week ago" come from the calendar
 (`date(target_day, '-2 day')`), not from the previous row, so a missing day can never shift a lag.
 Every lagged feature stores the day it came from (`lag2_day`, `lag7_day`, `weather_day`).
