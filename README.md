@@ -173,9 +173,26 @@ failed run loses nothing: the next run starts from the last landed hour minus an
 `monitor.py` raises an ALARM for the gap, missing hours and stale data. Design, operations and evidence:
 **[docs/pipeline.md](docs/pipeline.md)**.
 
+## Serving layer (M6)
+
+`src/build_serving.py` runs in the pipeline after `clean.py` and rebuilds, in one transaction, a small star schema that
+applies the M4 rules once (trusted values, each region's local clock with DST, the 20-hour coverage rule, US holidays):
+
+| Table | Grain |
+|---|---|
+| `fact_region_hour` | one row per region per UTC hour (demand, EIA forecast, error, the city's weather, local date and hour) |
+| `fact_region_day` | one row per region per local day (sums with their counts, so MAPE and means re-aggregate; `is_valid_day`) |
+| `dim_date` | one row per local day (holiday, working day, season) |
+| `dim_region` | one row per region (time zone, representative city) |
+
+`validate.py` stops the run if the serving layer disagrees with the cleaned tables (reconciliation, each region-hour once,
+no fact without its dimension row, MAPE from the daily sums equals the core). `python src/measure.py` measures sizes,
+plans and timings on a copy of the database. Design, history decisions, measurements and drills:
+**[docs/design.md](docs/design.md)**.
+
 ## Status
 
-M5 — pipeline running on a schedule since 2026-11-28 17:26 UTC
+M6 — serving layer built every run; pipeline scheduled since 2026-11-28
 
 ## Team
 

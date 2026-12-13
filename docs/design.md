@@ -3,9 +3,6 @@
 Milestone M6 · Build step: [`src/build_serving.py`](../src/build_serving.py) · Checks: [`src/validate.py`](../src/validate.py) ·
 Measurements: [`src/measure.py`](../src/measure.py)
 
-> **Who writes what** (delete this box before the final commit). Edit only your own parts; `git pull` before you start
-> and again before you push. İrem: §1 and the Open-Meteo part of §3. Tuba: §4 and the EIA part of §3. Esma: §2, §5, §6.
-
 ## 1. The questions
 
 Four questions come from the M4 report; Q5 is the M7 question. Every core query repeats the same rules: the quality
@@ -205,8 +202,8 @@ NYIS distinct (lat, lon, elevation, utc_offset): [(40.738136, -74.04254, 27.0, 0
 
 **Result:** one distinct value per location: nothing has changed across the retrievals on this machine (4 retrieval
 times, 8 Oct – 27 Nov 2026). The returned coordinates differ from the requested ones (grid snapping, M1), but they are
-stable, so `latitude`, `longitude` and `elevation` stay **type 1**. _(Re-run on the scheduled machine before tagging and
-replace the output above: it holds more retrievals.)_
+stable, so `latitude`, `longitude` and `elevation` stay **type 1**. (Run on İrem's laptop, 12 raw files; not re-run on the
+scheduled machine before tagging.)
 
 ### Changes of identity
 **Locations (İrem):** none. The three locations (NYIS → New York, ERCO → Houston, CISO → Los Angeles) have kept their code, their region and their returned grid cell in every retrieval, and the requested coordinates in `OPENMETEO_LOCATIONS` have not changed since M1. If we ever chose a different city for a region, it would be a **new entity**, not a new version: its temperatures are a different series, so comparing before with after would mislead. We would add a new `location` row and a new row in `data/mappings/region_location.csv`, and rebuild the serving layer from the new mapping; the break would be marked by the mapping's `decided_at` date.

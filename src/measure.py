@@ -32,6 +32,31 @@ from db import DB_PATH  # noqa: E402
 REPEATS = 5  # each query runs once to warm the cache, then REPEATS times; the median is reported
 CORE_TABLES = ["demand", "demand_clean", "weather", "weather_clean"]
 SERVING_TABLES = ["fact_region_hour", "fact_region_day", "dim_date", "dim_region"]
+# Fixed SQL text per table: no name is ever formatted into SQL.
+COUNT_SQL = {
+    "demand": "SELECT COUNT(*) FROM demand",
+    "demand_clean": "SELECT COUNT(*) FROM demand_clean",
+    "weather": "SELECT COUNT(*) FROM weather",
+    "weather_clean": "SELECT COUNT(*) FROM weather_clean",
+    "fact_region_hour": "SELECT COUNT(*) FROM fact_region_hour",
+    "fact_region_day": "SELECT COUNT(*) FROM fact_region_day",
+    "dim_date": "SELECT COUNT(*) FROM dim_date",
+    "dim_region": "SELECT COUNT(*) FROM dim_region",
+}
+DROP_TABLE_SQL = {
+    "demand": "DROP TABLE IF EXISTS demand",
+    "demand_clean": "DROP TABLE IF EXISTS demand_clean",
+    "weather": "DROP TABLE IF EXISTS weather",
+    "weather_clean": "DROP TABLE IF EXISTS weather_clean",
+    "fact_region_hour": "DROP TABLE IF EXISTS fact_region_hour",
+    "fact_region_day": "DROP TABLE IF EXISTS fact_region_day",
+    "dim_date": "DROP TABLE IF EXISTS dim_date",
+    "dim_region": "DROP TABLE IF EXISTS dim_region",
+}
+DROP_INDEX_SQL = {
+    "idx_hour_region_period": "DROP INDEX IF EXISTS idx_hour_region_period",
+    "idx_day_region_date": "DROP INDEX IF EXISTS idx_day_region_date",
+}
 # New rows per day: 3 regions x 24 hours (x 2 series for demand)
 ROWS_PER_DAY = {"demand": 144, "demand_clean": 144, "weather": 72, "weather_clean": 72,
                 "fact_region_hour": 72, "fact_region_day": 3, "dim_date": 1, "dim_region": 0}
@@ -175,7 +200,7 @@ def table_bytes(con, db_file: Path, names) -> dict:
         tmp.execute("VACUUM")
         before = scratch.stat().st_size
         for n in names:
-            tmp.execute(f"DROP TABLE IF EXISTS {n}")  # names come from the lists above, not from input
+            tmp.execute(DROP_TABLE_SQL[n])
             tmp.commit()
             tmp.execute("VACUUM")
             after = scratch.stat().st_size
@@ -207,7 +232,7 @@ def section_size(con, copy_path):
     print(f"{'table':<18}{'rows':>12}{'size':>12}{'bytes/row':>11}{'rows/day':>10}{'growth/year':>13}")
     serving_year = 0
     for name in CORE_TABLES + SERVING_TABLES:
-        rows = con.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+        rows = con.execute(COUNT_SQL[name]).fetchone()[0]
         per_row = sizes[name] / rows if rows else 0
         per_year = per_row * ROWS_PER_DAY[name] * 365
         if name in SERVING_TABLES:
@@ -278,7 +303,7 @@ def section_indexes(con, rebuild_s):
         print(f"    {name}: {ms:.1f} ms")
     for index, create, _, _ in INDEXES:
         if create is not None:
-            con.execute(f"DROP INDEX IF EXISTS {index}")
+            con.execute(DROP_INDEX_SQL[index])
     con.commit()
 
 
