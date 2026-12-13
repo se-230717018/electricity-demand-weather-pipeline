@@ -220,25 +220,151 @@ replace the output above: it holds more retrievals.)_
 
 ## 4. Physical design
 
-_(Tuba — everything in this section comes from `python src/measure.py`.)_
+All numbers below come from `python src/measure.py`, run on Tuba's laptop (MacBook Air, SQLite 3.45.3, Python 3.12.7)
+on 2026-12-13 against the database as of 29 Nov 2026. The script copies `data/grid.db` to a temporary file and measures
+there: index builds and rebuilds never touch the real database (hashed before and after). Times are the median of 5 runs
+after one warm-up run.
 
 ### Size and growth
 
+| Table | Rows | Size (with its indexes) | Bytes per row | New rows per day | Growth per year |
+|---|---|---|---|---|---|
+| `fact_region_hour` | 208,038 | 14.7 MB | 71 | 72 (3 regions × 24 h) | 1.9 MB |
+| `fact_region_day` | 8,673 | 0.5 MB | 61 | 3 | 0.1 MB |
+| `dim_date` | 2,891 | 0.2 MB | 71 | 1 | < 0.1 MB |
+| `dim_region` | 3 | 0.0 MB (one page) | — | 0 | 0 |
+| **serving layer** | | **15.5 MB** | | | **≈ 2.0 MB** |
+| core tables (`demand`, `demand_clean`, `weather`, `weather_clean`) | | 119.8 MB | | | ≈ 15 MB |
+
+The serving layer is 13 % of the core tables, because it keeps one row per region-hour (D and DF side by side) instead
+of one per series, and no `_raw` columns. A full rebuild (`build_serving.build`) takes **1.7 s** (median of 3; min and
+max 1.7 s), less than 0.1 % of the hourly schedule. Growth is about 2 MB per year; even 100× the data (≈ 1.5 GB, more
+regions or sub-hourly data) would rebuild in roughly 3 minutes if time grows linearly, still inside the hour. That is an
+estimate, not a measurement.
+
 ### Questions and plans
 
-| Question | Plan | Time (ms) |
+| Question | Plan (`EXPLAIN QUERY PLAN`) | Time (ms) |
 |---|---|---|
+| Q1 peak local hour by month | `SCAN` hourly fact · dimensions by `INTEGER PRIMARY KEY` · temp B-tree for `GROUP BY` | 91.9 |
+| Q2 holiday vs same weekday | `SCAN` daily fact · `dim_date` by primary key · automatic covering indexes and Bloom filters for the self-join | 5.1 |
+| Q3 demand by temperature at 17:00 local | `SCAN` hourly fact · `dim_region` by primary key · temp B-tree for `GROUP BY` | 8.9 |
+| Q4 MAPE on hot summer days vs others | `SCAN` daily fact · `dim_date` by primary key · temp B-tree for the window `ORDER BY` and the `GROUP BY` | 2.6 |
+| Q5 M7 training table (8,640 rows) | `SCAN` daily fact · both dimensions by primary key · temp B-tree for `ORDER BY` | 10.2 |
+
+Every question reads its whole fact table (`SCAN`): each one aggregates the full history, so no index can avoid reading
+every row. The dimension lookups are already the fastest path SQLite has: `date_key` and `region_key` are
+`INTEGER PRIMARY KEY`, so each lookup is a rowid search. The slowest question takes 92 ms.
 
 ### Indexes
 
+Q1–Q5 scan everything, so the indexes were tested on the queries that read a *slice*: two point queries we expect once
+there is a dashboard or a monitoring view (P1, P2), and the duplicate check that `validate.py` runs every hour (V1).
+
 | Index | For query | Plan before → after | Time before → after | Build time and size, without → with |
 |---|---|---|---|---|
+| `idx_hour_region_period` on `fact_region_hour (region_key, period_utc)` | P1: one region, last 7 days, hourly (169 rows) | `SCAN` + temp B-tree for `ORDER BY` → `SEARCH USING INDEX (region_key=? AND period_utc>?)` | 6.30 → 0.09 ms | +59 ms per rebuild (1.70 → 1.76 s); +5.8 MB (+40 % of the table) |
+| same index | V1: `validate.py`, each region-hour once | `SCAN` + temp B-tree for `GROUP BY` → `SCAN USING COVERING INDEX` | 82.1 → 46.2 ms | (same index) |
+| `idx_day_region_date` on `fact_region_day (region_key, date_key)` | P2: one region, daily MAPE, last 90 days (90 rows) | `SCAN` + temp B-tree for `ORDER BY` → `SEARCH USING INDEX (region_key=? AND date_key>?)` | 0.21 → 0.03 ms | +2 ms; +0.1 MB |
+
+With both indexes in place, Q1, Q3, Q4 and Q5 were unchanged (99.7, 8.9, 2.6, 10.4 ms), but **Q2 went from 5.1 to
+402.5 ms**. Q2 reads only `fact_region_day` and the dimensions, so `idx_day_region_date` is the only index that could
+change it: the planner used it for the self-join instead of the automatic index and Bloom filter it built before.
+
+**Decision: no extra indexes for now.** `idx_day_region_date` saves 0.2 ms on a 9,000-row table and costs Q2 a factor
+of 80. `idx_hour_region_period` makes P1 70× faster and V1 36 ms faster, but nobody runs P1 yet, and the index costs
+59 ms on every hourly rebuild, more than the 36 ms it saves in `validate.py`, plus 5.8 MB. We will add it to
+`build_serving.py` (non-unique, so the `between_join` drill in §5 still fails in `validate.py` and not at insert)
+when a dashboard starts asking P1-type queries.
 
 ### The storage choice
 
+The serving layer stays in the same **SQLite** file as the core tables. The whole database is 135 MB and grows by about
+17 MB a year. There is one writer (the scheduled run), one reader at a time, and no server to keep alive on a laptop.
+The rebuild needs a transaction around four tables: if any step fails, the previous serving layer stays in place
+(`build_serving.py`), and SQLite gives us that inside one file. Most of the questions are aggregates over many rows, so a
+columnar engine (DuckDB, Parquet) would scan faster, but every question already answers in under 0.1 s, and a second
+engine would add a second copy of the data and a second dependency to keep in sync. We would reconsider if the hourly
+fact table reached tens of millions of rows and Q1-type scans took seconds.
+
 ### Views or tables
 
+**Tables.** The local clock is the rule every question needs, and it cannot be a SQL view: SQLite has no time zone
+rules, so the UTC → local conversion with daylight saving time is done in Python (`zoneinfo`). A view could only give
+UTC hours, or a fixed offset that is wrong for part of every year. Measured on the same question (daily MAPE per region,
+valid days only, 8,640 region-days):
+
+| Path | Time |
+|---|---|
+| Core tables + Python clock and coverage rule (what every query would have to repeat without the table) | 1,015 ms |
+| `fact_region_day` | 3.1 ms |
+
+The table answers 332× faster and costs one 1.7 s rebuild per hourly run. Because it is rebuilt from the cleaned tables
+every run, it cannot drift from them, and `validate.py` checks that it doesn't (§5).
+
 ### measure.py output
+
+```
+measure.py · 2026-12-13T17:04Z · SQLite 3.45.3 · Python 3.12.7 · darwin
+
+== 1. Size and growth ==
+database file (copy, after VACUUM): 135.3 MB
+table                     rows        size  bytes/row  rows/day  growth/year
+demand                 415,679     49.0 MB        118       144       6.2 MB
+demand_clean           415,679     28.1 MB         68       144       3.6 MB
+weather                208,008     24.1 MB        116        72       3.0 MB
+weather_clean          208,008     18.5 MB         89        72       2.3 MB
+fact_region_hour       208,038     14.7 MB         71        72       1.9 MB
+fact_region_day          8,673      0.5 MB         61         3       0.1 MB
+dim_date                 2,891      0.2 MB         71         1       0.0 MB
+dim_region                   3      0.0 MB       2731         0       0.0 MB
+serving layer 15.5 MB = 13% of the core tables (119.8 MB); grows about 2.0 MB per year
+dates covered: 2018-12-31 .. 2026-11-29
+full rebuild (build_serving.build, 3 runs): median 1.7 s (min 1.7, max 1.7)
+
+== 2. Questions and plans (serving layer, no extra indexes) ==
+Q1 peak local hour by month: 91.9 ms, 864 rows
+    plan: SCAN h | SEARCH r USING INTEGER PRIMARY KEY (rowid=?) | SEARCH d USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR GROUP BY
+Q2 holiday vs same weekday: 5.1 ms, 3 rows
+    plan: CO-ROUTINE normal | SCAN f | SEARCH d USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR GROUP BY | SCAN r USING COVERING INDEX sqlite_autoindex_dim_region_1 | BLOOM FILTER ON f (region_key=?) | SEARCH f USING AUTOMATIC PARTIAL COVERING INDEX (region_key=?) | SEARCH d USING INTEGER PRIMARY KEY (rowid=?) | BLOOM FILTER ON n (region_key=? AND year=? AND month=? AND weekday=?) | SEARCH n USING AUTOMATIC COVERING INDEX (region_key=? AND year=? AND month=? AND weekday=?)
+Q3 demand by temperature, 17:00 local: 8.9 ms, 28 rows
+    plan: SCAN h | SEARCH r USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR GROUP BY
+Q4 MAPE, hot summer days vs other: 2.6 ms, 3 rows
+    plan: CO-ROUTINE summer | CO-ROUTINE (subquery-3) | SCAN f | SEARCH d USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR ORDER BY | SCAN (subquery-3) | SCAN s | SEARCH r USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR GROUP BY
+Q5 M7 training table: 10.2 ms, 8,640 rows
+    plan: SCAN f | SEARCH r USING INTEGER PRIMARY KEY (rowid=?) | SEARCH d USING INTEGER PRIMARY KEY (rowid=?) | USE TEMP B-TREE FOR ORDER BY
+
+== 3. Indexes (each measured without, then with) ==
+parameters: region_key 1, since 2026-11-22T09:00Z (P1), since 20260901 (P2)
+P1 one region, last 7 days, hourly (dashboard)  [idx_hour_region_period]  (169 rows)
+    plan before: SCAN fact_region_hour | USE TEMP B-TREE FOR ORDER BY
+    plan after:  SEARCH fact_region_hour USING INDEX idx_hour_region_period (region_key=? AND period_utc>?)
+    time: 6.30 ms -> 0.09 ms
+    index build: 59 ms, +5.8 MB (serving rebuild 1.7 s -> 1.7 s)
+V1 validate.py: each region-hour once  [idx_hour_region_period]  (1 rows)
+    plan before: CO-ROUTINE (subquery-1) | SCAN fact_region_hour | USE TEMP B-TREE FOR GROUP BY | SCAN (subquery-1)
+    plan after:  CO-ROUTINE (subquery-1) | SCAN fact_region_hour USING COVERING INDEX idx_hour_region_period | SCAN (subquery-1)
+    time: 82.13 ms -> 46.16 ms
+    index build: 59 ms, +5.8 MB (serving rebuild 1.7 s -> 1.7 s)
+P2 one region, daily MAPE, last 90 days (monitoring)  [idx_day_region_date]  (90 rows)
+    plan before: SCAN fact_region_day | USE TEMP B-TREE FOR ORDER BY
+    plan after:  SEARCH fact_region_day USING INDEX idx_day_region_date (region_key=? AND date_key>?)
+    time: 0.21 ms -> 0.03 ms
+    index build: 2 ms, +0.1 MB (serving rebuild 1.7 s -> 1.7 s)
+questions Q1-Q5 with both indexes (a full scan must not get slower):
+    Q1 peak local hour by month: 99.7 ms
+    Q2 holiday vs same weekday: 402.5 ms
+    Q3 demand by temperature, 17:00 local: 8.9 ms
+    Q4 MAPE, hot summer days vs other: 2.6 ms
+    Q5 M7 training table: 10.4 ms
+
+== 4. Views or tables: daily MAPE per region (Q4's first step), valid days only ==
+core tables + Python clock (what a view would have to do each time): 1,015 ms, 8,640 days
+serving table fact_region_day:                                    3.1 ms, 8,640 days
+the table answers 332x faster; it costs one rebuild of 1.7 s per hourly run
+
+data/grid.db unchanged: OK (hashed before and after)
+```
 
 ## 5. Validation
 
