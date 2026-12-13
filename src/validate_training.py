@@ -5,6 +5,7 @@ M7: STOP checks on training_day. Exit 1 if any check fails, so run_pipeline.py s
 2. Every feature comes from the day it claims (D-2, D-7, D-2 for weather).
 3. One row per unit (region, target day).
 """
+import sqlite3
 import sys
 
 from db import DB_PATH, connect
@@ -37,7 +38,11 @@ def main() -> int:
     failed = []
     try:
         for name, sql in CHECKS:
-            bad = con.execute(sql).fetchone()[0]
+            try:
+                bad = con.execute(sql).fetchone()[0]
+            except sqlite3.OperationalError as e:   # e.g. training_day was never built
+                print(f"STOP: cannot check training_day: {e}")
+                return 1
             status = "ok" if bad == 0 else f"STOP ({bad} bad)"
             print(f"  {status:<14} {name}")
             if bad:

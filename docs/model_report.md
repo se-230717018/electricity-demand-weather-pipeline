@@ -30,10 +30,10 @@ Every value reaches SQL through a named placeholder (`:min_hours`, `:prediction_
 
 | | |
 |---|---|
-| Rows | 8,443 |
+| Rows | 8,443: CISO 2,817, ERCO 2,817, NYIS 2,809 |
 | Target days | 2019-01-08 .. 2026-09-30 |
 | Valid region-days in the serving layer | 8,465 |
-| Dropped | 22, because D−2, D−7 or D−2's weather did not have ≥ 20 trusted hours (the first week of the data, and days next to gaps) |
+| Dropped | 22. Twenty are the first days of the data (1–7 Jan 2019, no D−7 yet; NYIS 3 Jan was not a valid day). Two are NYIS days (2026-02-11, 2026-02-16) whose D−2 or D−7 had fewer than 20 trusted hours. |
 
 **Features as of the prediction time.** "Two days ago" and "a week ago" come from the calendar
 (`date(target_day, '-2 day')`), not from the previous row, so a missing day can never shift a lag.
@@ -74,12 +74,13 @@ After restoring the step, all 7 checks passed (exit 0) and the drill copy was de
 
 | Feature | Comes from (table, column) | Becomes known at | Known by the prediction time (D−1 10:00)? | Fitted on |
 |---|---|---|---|---|
-| `lag2_mwh` | `fact_region_hour.demand_mwh`, day D−2 | end of D−2, plus EIA's publication delay | **Almost.** D−2 has ended 10 h before the prediction, and EIA's delay is normally shorter (`docs/pipeline.md`). But the table uses the value as it exists now, after any revision, not the value that had arrived at D−1 10:00. | not fitted (mean of one day's hours) |
+| `lag2_mwh` | `fact_region_hour.demand_mwh`, day D−2 | end of D−2, plus EIA's publication delay | **Almost.** D−2 ended 10 h before the prediction. The newest D hour was at most 1.7 h old at retrieval, so D−2 has arrived by then. But EIA revised 20 D values after they first appeared, the oldest 12.6 h after the hour (`docs/pipeline.md`, delay table), and the table uses the value as it is now, after revision, not the value that existed at D−1 10:00. The last hours of D−2 can still change after the prediction. | not fitted (mean of one day's hours) |
 | `lag7_mwh` | `fact_region_hour.demand_mwh`, day D−7 | end of D−7 | Yes, 6 days before the prediction | not fitted |
-| `temp_mean_lag2`, `temp_max_lag2` | `fact_region_hour.temperature_c`, day D−2 | end of D−2, then Open-Meteo's archive delay | **Almost.** Open-Meteo fills its last few days with model forecasts and replaces them with reanalysis later (M5). At D−1 10:00 the D−2 value would have been a preliminary one; the table holds the final one. The difference is small for a daily mean. | not fitted |
+| `temp_mean_lag2`, `temp_max_lag2` | `fact_region_hour.temperature_c`, day D−2 | end of D−2, then Open-Meteo's archive delay | **Almost.** At D−1 10:00 the D−2 weather exists, but it is provisional: the reanalysis (ERA5) lags about 6 days, and only values older than 8 days never changed between retrievals (`docs/pipeline.md`). The table holds the final value, not the provisional one an operator would have seen. For a daily mean the difference is small, but we did not measure it. | not fitted |
 | `weekday`, `month`, `season` | `dim_date`, day D | known in advance | Yes | not fitted (calendar rule) |
 | `is_holiday`, `is_working_day` | `dim_date` (US federal holiday calendar), day D | known in advance | Yes | not fitted (fixed calendar) |
 | `region` | `dim_region.respondent` | fixed | Yes | encoder: training rows (inside the Pipeline) |
+| `eia_df_mwh` (baseline, not a feature) | `fact_region_hour.forecast_mwh`, day D | EIA labels it a day-ahead forecast, issued before D | **Almost.** We take EIA's label on trust: our pipeline only sees a DF hour once the API returns it (the newest DF hour was at most 7.4 h old at retrieval), so we cannot verify when it was issued. | not fitted |
 | Coverage rule (≥ 20 hours) | `build_training.py` `MIN_HOURS` | fixed in M4, before any model | Yes | not fitted; a rule from M4, not tuned on the test set |
 | Level baseline (mean per region × weekday × month) | `training_day.target_mwh` | — | Yes, if fitted on training rows | **training rows only** (`train_model.py`) |
 | Scaler / encoder / imputer | — | — | Yes, if fitted on training rows | **training rows only** (inside the Pipeline) |
