@@ -156,8 +156,32 @@ tables do not carry.
 
 #### EIA (region names and codes)
 
-_(Tuba — query over the raw EIA files: has `respondent-name` (or any region attribute) ever changed between retrievals?
-Paste the query and its result.)_
+
+The raw files are JSON, so the check reads them in Python (no database involved): `src/eia_history.py` collects every
+distinct `respondent-name` that EIA returned for each respondent, over all retrievals, plus the type names and units.
+
+```python
+for p in files:
+    ts = p.stem.split("_", 1)[0]
+    for rec in json.loads(p.read_text(encoding="utf-8"))["response"]["data"]:
+        names[rec.get("respondent")][rec.get("respondent-name")].add(ts)
+        types[rec.get("type")].add(rec.get("type-name"))
+        units.add(rec.get("value-units"))
+```
+
+```
+147 raw files, 22 retrieval times, 20261010T154440Z .. 20261129T101004Z
+CISO: 'California Independent System Operator' in 22 retrievals (20261010T154440Z .. 20261129T101004Z)
+ERCO: 'Electric Reliability Council of Texas, Inc.' in 22 retrievals (20261010T154440Z .. 20261129T101004Z)
+NYIS: 'New York Independent System Operator' in 22 retrievals (20261010T154440Z .. 20261129T101004Z)
+type names: {'D': ['Demand'], 'DF': ['Day-ahead demand forecast']}
+value-units: ['megawatthours']
+```
+
+**Result:** one name per respondent in every retrieval (22 retrieval times, 10 Oct – 29 Nov 2026, Tuba's laptop);
+the type names and the unit have not changed either. `respondent_name` stays **type 1**: the loader already keeps the
+newest retrieval's name (`UPSERT_REGION`), and a renaming would not change any number we report.
+_(Re-run on the scheduled machine before tagging and replace the output above: it holds more retrievals.)_
 
 #### Open-Meteo (locations)
 
@@ -192,7 +216,7 @@ replace the output above: it holds more retrievals.)_
 ### Changes of identity
 **Locations (İrem):** none. The three locations (NYIS → New York, ERCO → Houston, CISO → Los Angeles) have kept their code, their region and their returned grid cell in every retrieval, and the requested coordinates in `OPENMETEO_LOCATIONS` have not changed since M1. If we ever chose a different city for a region, it would be a **new entity**, not a new version: its temperatures are a different series, so comparing before with after would mislead. We would add a new `location` row and a new row in `data/mappings/region_location.csv`, and rebuild the serving layer from the new mapping; the break would be marked by the mapping's `decided_at` date.
 
-**Regions (Tuba):** _(…)_
+**Regions (Tuba):** none. The three respondent codes (NYIS, ERCO, CISO) and their names have been the same in every retrieval since M1, and the codes in `EIA_RESPONDENTS` have not changed. A new `respondent_name` for the same code would be a type 1 overwrite (same grid, new label). A changed or retired code is different: EIA returns no rows for a retired code without an error (only freshness would show it, `pipeline.md` §5), and a merged or split balancing authority covers a different area, so its demand is a different series. It would be a **new entity**: a new `region` row, a new row in `region_location.csv` with its own `decided_at`, a time zone in `REGION_TZ`, and a rebuild of the serving layer. The old code's history stays under the old key and is never joined to the new one.
 
 ## 4. Physical design
 
