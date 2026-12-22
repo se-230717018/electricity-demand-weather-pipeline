@@ -108,7 +108,48 @@ After restoring the step, all 7 checks passed (exit 0) and the drill copy was de
 <Esma: which of the three problems, with evidence>
 
 ## 7. The ceiling
-<Tuba: estimate or argument; the results read against it>
+**Question.** How low can the error go with the data we store, and what is the missing information worth?
+
+**Method** (`python src/ceiling.py`). We train the same model four times and each time give it more information. Rungs B, C
+and D are leaks on purpose: they measure a ceiling and are never candidate models. Three 12-month blocks are scored
+(2022-10-01 to 2025-09-30, about 1,090 days per region), each by a model trained only on earlier days. The final test set
+is not read. The error is the MAPE of the daily mean demand, and every row is scored on the same days.
+
+| Information | CISO | ERCO | NYIS |
+|---|---|---|---|
+| Persistence (D−7) | 5.70 % | 7.83 % | 7.29 % |
+| **A** Known at D−1 10:00 (the features of `training_day`) | 3.43 % | 4.93 % | 4.78 % |
+| **B** A + demand of D−1 | 2.20 % | 3.08 % | 3.22 % |
+| **C** A + observed weather of D (a perfect weather forecast) | 2.98 % | 3.25 % | 3.18 % |
+| **D** A + both | 1.98 % | 2.61 % | 2.47 % |
+| EIA day-ahead | 4.24 % | 1.78 % | 2.40 % |
+| EIA, constant offset removed (offset fitted on earlier days) | 3.72 % | 1.75 % | 1.40 % |
+
+Rows A–D are a linear model (ridge). Gradient-boosted trees on the same rungs differ by at most 0.18 points, so the
+picture does not depend on the model family.
+
+**What it says.**
+
+- **ERCO and NYIS: the ceiling is set by the information, not by the model.** With what is known at D−1 10:00 the error is
+  about 4.8–4.9 %, two to three times EIA's. Even with yesterday's demand and a perfect weather forecast (row D) our data
+  does not get below EIA. We do not expect any model on these features to beat EIA in these two regions.
+- **CISO: EIA can be beaten.** Row A is already below EIA (3.43 % against 4.24 %), and still below it after EIA's constant
+  offset is removed (3.72 %).
+- **What the missing information is worth.** A perfect weather forecast would lower the error by 1.7 points in ERCO, 1.6 in
+  NYIS and 0.5 in CISO. Yesterday's demand would lower it by 1.9, 1.6 and 1.2 points.
+- **Part of EIA's error in NYIS is a constant offset.** Removing it lowers EIA's error from 2.40 % to 1.40 %, which agrees
+  with the bias found in M4.
+
+**How to read section 8 against it.** A model close to row A has used what the features contain; more tuning will not
+close the gap to EIA in ERCO and NYIS. A model clearly below row A on the test set should first be checked for a leak.
+
+**Limits.** This is an estimate, not a proof. The settings were fixed, not tuned, and each region has one weather point.
+Row D is the ceiling of *our data*, not of the problem: EIA's own error in ERCO and NYIS shows that lower is possible.
+Row C uses observed weather, so a real weather forecast would help less.
+
+**Hourly and daily errors are not the same number.** M4 reported EIA's error hour by hour. Our target is a daily mean, where
+errors inside a day partly cancel. On the days scored here EIA's error is 6.61 % hour by hour but 4.24 % for the daily mean
+in CISO (ERCO 2.45 % and 1.78 %, NYIS 2.63 % and 2.40 %). The model must be compared with the daily number.
 
 ## 8. Results
 <Tuba: one table, every model and baseline, the same metric, the final test set>
