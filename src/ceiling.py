@@ -41,6 +41,7 @@ SCORED_YEARS = 3
 MIN_HOURS = 20        # the coverage rule of training_day (M4)
 COMFORT_C = 18.0      # demand rises on both sides of about 15-18 C (M4 section 6)
 SEED = 0
+OFFSET_DAYS = 28      # EIA's recent offset: median of the last 28 valid days known at D-1 10:00
 
 # training_day plus the two things nobody knows at D-1 10:00: demand of D-1 and weather of D.
 DATA_SQL = """
@@ -97,6 +98,10 @@ def add_features(df: pd.DataFrame) -> pd.DataFrame:
         df[f"cool_{name}"] = (df[col] - COMFORT_C).clip(lower=0)
     df["cool_max_lag2"] = (df["temp_max_lag2"] - COMFORT_C).clip(lower=0)
     df["cool_max_d"] = (df["temp_max_d"] - COMFORT_C).clip(lower=0)
+    # EIA's offset drifts (CISO), so it is also measured on recent days only, never later than D-2.
+    ratio = df["target_mwh"] / df["eia_df_mwh"]
+    df["recent_offset"] = ratio.groupby(df["respondent"]).transform(
+        lambda r: r.shift(2).rolling(OFFSET_DAYS).median())
     return df
 
 
@@ -139,6 +144,7 @@ def score_region(df: pd.DataFrame, test_start: str) -> pd.DataFrame:
             "persistence (D-7)": test["lag7_mwh"],
             "EIA day-ahead": test["eia_df_mwh"],
             "EIA, constant offset removed": test["eia_df_mwh"] * offset,
+            "EIA, recent offset removed": test["eia_df_mwh"] * test["recent_offset"],
         }
         for family, make in FAMILIES:
             for rung, columns in RUNGS:

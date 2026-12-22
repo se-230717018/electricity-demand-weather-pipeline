@@ -123,7 +123,8 @@ is not read. The error is the MAPE of the daily mean demand, and every row is sc
 | **C** A + observed weather of D (a perfect weather forecast) | 2.98 % | 3.25 % | 3.18 % |
 | **D** A + both | 1.98 % | 2.61 % | 2.47 % |
 | EIA day-ahead | 4.24 % | 1.78 % | 2.40 % |
-| EIA, constant offset removed (offset fitted on earlier days) | 3.72 % | 1.75 % | 1.40 % |
+| EIA, constant offset removed (one offset, fitted on all earlier days) | 3.72 % | 1.75 % | 1.40 % |
+| EIA, recent offset removed (median of the last 28 valid days, up to D−2) | 1.70 % | 1.74 % | 1.34 % |
 
 Rows A–D are a linear model (ridge). Gradient-boosted trees on the same rungs differ by at most 0.18 points, so the
 picture does not depend on the model family.
@@ -133,18 +134,25 @@ picture does not depend on the model family.
 - **ERCO and NYIS: the ceiling is set by the information, not by the model.** With what is known at D−1 10:00 the error is
   about 4.8–4.9 %, two to three times EIA's. Even with yesterday's demand and a perfect weather forecast (row D) our data
   does not get below EIA. We do not expect any model on these features to beat EIA in these two regions.
-- **CISO: EIA can be beaten.** Row A is already below EIA (3.43 % against 4.24 %), and still below it after EIA's constant
-  offset is removed (3.72 %).
+- **CISO: the published forecast can be beaten, but only because it drifts.** Row A is below EIA (3.43 % against 4.24 %).
+  But EIA's CISO forecast has become more and more too low: on average 0.52 % in the first half of 2021, 4.95 % in the
+  first half of 2024 and 6.45 % in the first half of 2025, when it was too low on every single day. Multiplying it by its
+  recent offset, which needs no weather and no model, gives 1.70 %, better than row A and even than row D. We do not know
+  why the forecast drifts.
+- **The fair opponent is EIA with its recent offset removed.** It uses only days known at the prediction time, and it is
+  better than row D in all three regions. A model that beats only the published forecast in CISO has corrected an offset;
+  it has not shown that weather helps.
 - **What the missing information is worth.** A perfect weather forecast would lower the error by 1.7 points in ERCO, 1.6 in
   NYIS and 0.5 in CISO. Yesterday's demand would lower it by 1.9, 1.6 and 1.2 points.
-- **Part of EIA's error in NYIS is a constant offset.** Removing it lowers EIA's error from 2.40 % to 1.40 %, which agrees
-  with the bias found in M4.
+- **Part of EIA's error in NYIS is an offset too.** Removing it lowers EIA's error from 2.40 % to 1.34 %, which agrees with
+  the bias found in M4. That offset is stable, so one fixed number (1.40 %) does almost as well.
 
 **How to read section 8 against it.** A model close to row A has used what the features contain; more tuning will not
-close the gap to EIA in ERCO and NYIS. A model clearly below row A on the test set should first be checked for a leak.
+close the gap to EIA in ERCO and NYIS. In CISO a win over the published forecast must be read next to the offset-corrected
+one. A model clearly below row A on the test set should first be checked for a leak.
 
 **Limits.** This is an estimate, not a proof. The settings were fixed, not tuned, and each region has one weather point.
-Row D is the ceiling of *our data*, not of the problem: EIA's own error in ERCO and NYIS shows that lower is possible.
+Row D is the ceiling of *our data*, not of the problem: EIA's offset-corrected errors show that lower is possible.
 Row C uses observed weather, so a real weather forecast would help less.
 
 **Hourly and daily errors are not the same number.** M4 reported EIA's error hour by hour. Our target is a daily mean, where
