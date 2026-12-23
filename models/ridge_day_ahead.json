@@ -2,7 +2,7 @@
   "target": "mean hourly trusted actual demand (EIA D, MWh) of local day D, over the hours where D and EIA's day-ahead forecast are both trusted; only days with >= 20 such hours (training_day.target_mwh)",
   "unit": "one region (NYIS, ERCO, CISO) x one local calendar day D",
   "prediction_time": "D-1 at 10:00, the region's local clock; horizon: the whole of day D",
-  "built_from_run_id": "e37d9437",
+  "built_from_run_id": "0a4fe567",
   "training_window": [
     "2019-01-08",
     "2025-09-30"
@@ -71,8 +71,8 @@
     "EIA, recent offset removed": 1.634,
     "per_region": {
       "CISO": {
-        "ridge (with guard)": 3.486,
-        "ridge (no guard)": 3.491,
+        "ridge (with guard)": 3.485,
+        "ridge (no guard)": 3.49,
         "level (training mean per weekday x month)": 6.566,
         "persistence (same weekday, D-7)": 6.214,
         "EIA day-ahead (published)": 8.672,
@@ -89,8 +89,8 @@
         "EIA, recent offset removed": 1.311
       },
       "NYIS": {
-        "ridge (with guard)": 5.066,
-        "ridge (no guard)": 5.015,
+        "ridge (with guard)": 5.065,
+        "ridge (no guard)": 5.014,
         "level (training mean per weekday x month)": 6.826,
         "persistence (same weekday, D-7)": 7.532,
         "EIA day-ahead (published)": 2.322,
@@ -100,7 +100,7 @@
     },
     "bias_mean_signed_pct_error": {
       "ridge (with guard)": -0.211,
-      "ridge (no guard)": -0.161,
+      "ridge (no guard)": -0.162,
       "level (training mean per weekday x month)": -6.963,
       "persistence (same weekday, D-7)": 0.527,
       "EIA day-ahead (published)": -3.403,
@@ -239,8 +239,8 @@
       },
       "guard_fallbacks": 2,
       "test_mape": {
-        "ridge (with guard)": 3.486,
-        "ridge (no guard)": 3.491,
+        "ridge (with guard)": 3.485,
+        "ridge (no guard)": 3.49,
         "level (training mean per weekday x month)": 6.566,
         "persistence (same weekday, D-7)": 6.214,
         "EIA day-ahead (published)": 8.672,
@@ -409,8 +409,8 @@
       },
       "guard_fallbacks": 3,
       "test_mape": {
-        "ridge (with guard)": 5.066,
-        "ridge (no guard)": 5.015,
+        "ridge (with guard)": 5.065,
+        "ridge (no guard)": 5.014,
         "level (training mean per weekday x month)": 6.826,
         "persistence (same weekday, D-7)": 7.532,
         "EIA day-ahead (published)": 2.322,
