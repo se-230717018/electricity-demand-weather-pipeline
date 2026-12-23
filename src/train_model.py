@@ -5,7 +5,7 @@ Runs in run_pipeline.py after validate.py, on every run:
     python src/train_model.py            # needs PIPELINE_RUN_ID (set by run_pipeline.py)
 
 Reads training_day read-only and writes models/ridge_day_ahead.joblib and models/ridge_day_ahead.json.
-Every number in docs/model_report.md sections 4-6 and 8-10 comes from that card.
+Every number in docs/model_report.md sections 4-11 comes from that card.
 
 The rules (docs/model_report.md sections 4-5):
   split        by time: training = target days before TEST_START, final test = TEST_START and later, read once
@@ -33,6 +33,7 @@ from sklearn.linear_model import Ridge
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from ceiling import summary as ceiling_summary
 from explore import connect_ro, query
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -166,6 +167,7 @@ def main() -> int:
     con = connect_ro()
     try:
         data = add_features(query(con, DATA_SQL))
+        ceiling = ceiling_summary(con) if not data.empty else {}   # training days only (section 7)
     finally:
         con.close()
     if data.empty:
@@ -280,6 +282,7 @@ def main() -> int:
                       f"{SEED}, resampling whole region-weeks ({unit.nunique()} of them): demand moves in multi-day "
                       f"weather spells, so single days are not independent",
         },
+        "ceiling": ceiling,
         "guard": f"a test row with lag7_ratio, temp_mean_lag2 or temp_max_lag2 outside its region's training range "
                  f"uses the level baseline; {guard_total} of {len(test_all)} test rows fell back",
         "per_region": per_region,

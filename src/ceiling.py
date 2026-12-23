@@ -156,6 +156,33 @@ def score_region(df: pd.DataFrame, test_start: str) -> pd.DataFrame:
     return pd.concat(parts)
 
 
+def summary(con) -> dict:
+    """The numbers of docs/model_report.md section 7, for the model card (train_model.py). Never reads the test set."""
+    data = add_features(query(con, DATA_SQL, {"min_hours": MIN_HOURS, "test_start": TEST_START}))
+    mape, hourly, tree_gap = {}, {}, 0.0
+    for region, df in data.groupby("respondent"):
+        means = score_region(df, TEST_START).mean()
+        mape[region] = {name.replace(" [linear]", ""): round(float(v), 2) for name, v in means.items()
+                        if name != "eia_hourly" and not name.endswith("[trees]")}
+        hourly[region] = round(float(means["eia_hourly"]), 2)
+        tree_gap = max([tree_gap] + [abs(float(means[f"{rung} [linear]"] - means[f"{rung} [trees]"]))
+                                     for rung, _ in RUNGS])
+    # EIA's published forecast in CISO: mean signed % error per half-year (negative = forecast too low).
+    ciso = data[data["respondent"] == "CISO"]
+    day = pd.to_datetime(ciso["target_day"])
+    half = day.dt.year.astype(str) + "-H" + ((day.dt.month > 6) + 1).astype(str)
+    drift = ((ciso["eia_df_mwh"] / ciso["target_mwh"] - 1) * 100).groupby(half).mean()
+    return {
+        "method": f"src/ceiling.py: MAPE (%) of the daily mean demand over the last {SCORED_YEARS} 12-month blocks "
+                  f"before {TEST_START}, each scored by a ridge fitted on earlier days; the test set is not read. "
+                  "Rungs B, C and D use information nobody has at D-1 10:00 and are never candidate models",
+        "mape": mape,
+        "largest_gap_ridge_vs_trees_points": round(tree_gap, 2),
+        "eia_published_hour_by_hour_mape": hourly,
+        "ciso_eia_published_bias_by_half_year_pct": {k: round(float(v), 2) for k, v in drift.items()},
+    }
+
+
 def day_arg(text: str) -> str:
     try:
         return pd.to_datetime(text, format="%Y-%m-%d").strftime("%Y-%m-%d")
