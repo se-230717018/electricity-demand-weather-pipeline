@@ -96,16 +96,94 @@ After restoring the step, all 7 checks passed (exit 0) and the drill copy was de
 | `eia_df_mwh` as a feature | EIA's forecast of D is used as a **baseline only**. Feeding it into the model would turn the question "can weather and calendar beat EIA?" into "can we correct EIA?", a different question. |
 
 ## 4. Baselines and evaluation design
-<Esma: baselines; split and why; development scheme; final test set; metric and why>
+
+All numbers in sections 4–6 come from the model card [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json),
+written by `src/train_model.py` in pipeline run `e37d9437`.
+
+**Baselines.** Named in the problem card before any model was fitted, and every one fitted on training rows only:
+
+| Baseline | Definition | Fitted on |
+|---|---|---|
+| Level | training mean of the target per region × weekday × month | training rows |
+| Persistence | the same weekday a week earlier (`lag7_mwh`) | not fitted |
+| EIA day-ahead (published) | `eia_df_mwh`, EIA's own forecast of D | not fitted |
+| EIA, constant offset removed | `eia_df_mwh` × median(actual / EIA) per region: CISO 1.0163, ERCO 0.9971, NYIS 1.0233 | training rows |
+| EIA, recent offset removed | `eia_df_mwh` × median(actual / EIA) over the 28 calendar days ending D−2 (at least 20 of them) | not fitted: a rolling value of days known at D−1 10:00 (section 7) |
+
+**Split: by time, because the card is a forecast.** Training: target days 2019-01-08 … 2025-09-30 (7,365 rows).
+Final test set: 2025-10-01 … 2026-12-22 (1,325 rows), the same start as `ceiling.py`, which never read it. Never a
+shuffled split: a shuffled split would let the model learn from days after the ones it is tested on.
+
+**Development scheme: rolling origins inside the training days.** The last three 12-month blocks before the test set
+(2022-10 … 2023-09, 2023-10 … 2024-09, 2024-10 … 2025-09), each scored by a model fitted only on the days before that
+block. Every choice (the penalty α) is made on these three folds; the test set plays no part in it.
+
+**Final test set.** Its start (2025-10-01) is fixed; it is evaluated once per pipeline run, after every setting is
+chosen, and nothing is chosen on it. Because the schedule keeps running, new days join the end of the test set; the
+card records its window.
+
+**Metric: MAPE of the daily mean demand,** chosen before the model. The decision is a next-day plan in three regions of
+very different size (CISO, ERCO, NYIS), so the error is read as a share of demand, and it is the metric the ceiling uses
+(section 7). The card states the cost of errors is not symmetric (under-forecasting is worse), so the **bias** (mean
+signed percentage error; negative = under-forecast) is reported next to it.
 
 ## 5. Models and tuning
-<Esma: each model as a pipeline; each setting, the grid, how it was chosen; nested or not>
+
+**One model family, as one pipeline per region:** `OneHotEncoder(weekday, month)` + `StandardScaler` (numeric features)
++ `Ridge`, a scikit-learn `Pipeline` fitted on training rows only, so the encoder and the scaler never see a test row.
+
+**The target is written relative to a baseline:** `y = log(demand of D / demand of D−2)`, and the forecast is
+`demand of D−2 × exp(model)`. The model's zero is "the same as two days ago"; each coefficient is an adjustment to that.
+
+**Features** (the leakage audit, section 3): `weekday`, `month`, `lag7_ratio` = log(D−7 / D−2), `heat_lag2` and
+`cool_lag2` (degrees below / above 18 °C on D−2), `cool_max_lag2`, `temp_mean_lag2`, `is_holiday`, `is_working_day`.
+The 18 °C split is a fixed rule from M4 (section 6), not fitted.
+
+**The setting: α, chosen per region on the development folds only.** Grid α ∈ {0.01, 0.1, 1, 10, 100, 1000}; the α with
+the lowest mean MAPE over the three folds:
+
+| α | 0.01 | 0.1 | 1 | 10 | 100 | 1000 | chosen |
+|---|---|---|---|---|---|---|---|
+| CISO (dev MAPE %) | 3.434 | 3.434 | 3.433 | **3.426** | 3.496 | 4.208 | 10 |
+| ERCO | 4.937 | 4.936 | 4.933 | 4.912 | **4.863** | 4.903 | 100 |
+| NYIS | 4.792 | 4.791 | 4.783 | **4.729** | 4.773 | 5.189 | 10 |
+
+The chosen α is then refitted on all training days and tested once. We report only the final test set, not rolling-origin
+results, so the choice does not need to be nested; the folds above are the selection evidence.
+
+**Guard.** A test row whose `lag7_ratio`, `temp_mean_lag2` or `temp_max_lag2` lies outside its region's training range
+uses the level baseline instead: 5 of 1,325 test rows fell back (CISO 2, ERCO 0, NYIS 3). Both the guarded and the
+unguarded model are in the results.
+
+**Not tried:** trees (a second family is optional; `ceiling.py` found trees no better than ridge on the same features,
+section 7), and EIA's forecast as a feature (removed in the audit, section 3).
 
 ## 6. Diagnosis
-| Model | Training error | Test error |
-|---|---|---|
 
-<Esma: which of the three problems, with evidence>
+| Forecast | Training error (MAPE %) | Test error (MAPE %) |
+|---|---|---|
+| Ridge (no guard) | 4.482 | 4.215 |
+| Ridge (with guard) | — | 4.230 |
+| Level | 6.858 | 9.983 |
+| Persistence (D−7) | 7.147 | 6.820 |
+| EIA day-ahead (published) | 2.480 | 4.135 |
+| EIA, constant offset removed | 2.026 | 3.324 |
+| EIA, recent offset removed | 1.657 | 1.634 |
+
+Training errors are the mean of the three regions' MAPE on their training rows; test errors are pooled over all test rows.
+
+**Diagnosis: too little information, not too much variance and not a few rows.**
+
+- **Not too much variance.** The training error (4.482 %) is not below the test error (4.215 %). The penalty barely
+  matters: from α = 0.01 to α = 10 the development MAPE hardly changes (CISO 3.434 → 3.426, NYIS 4.792 → 4.729). The coefficients hardly move between the three development origins: NYIS `cool_lag2` −0.0572,
+  −0.0510, −0.0519; ERCO `heat_lag2` −0.0363, −0.0344, −0.0345.
+- **Not a few rows.** Refitting without the 1 % of training rows with the largest residuals leaves the coefficients
+  almost unchanged (NYIS `cool_lag2` −0.0501 → −0.0502, ERCO `heat_lag2` −0.0349 → −0.0336; the largest relative change
+  is CISO `cool_lag2`, −0.0142 → −0.0117). A robust loss would not change the answer.
+- **Too little information.** The test errors per region (CISO 3.486 %, ERCO 4.152 %, NYIS 5.066 %) sit where the
+  ceiling put a model that knows only what is known at D−1 10:00 (section 7, row A). Nothing in the features tells the
+  model what D's weather will be, which is what moves daily demand. The remedy is not a better model but more data: a
+  weather forecast for D, or demand of D−1 (section 11).
 
 ## 7. The ceiling
 **Question.** How low can the error go with the data we store, and what is the missing information worth?
