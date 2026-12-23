@@ -1,7 +1,8 @@
 # Model Report — Electricity Demand and Weather Pipeline
 
-Every number in this report comes from `src/build_training.py`, `src/validate_training.py` and the model card
-`models/<name>.json` written by `src/train_model.py`.
+Every number in this report comes from the pipeline: the row counts of section 2 are printed by `src/build_training.py`, and
+the numbers of sections 4–11 are in the model card [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json), written by
+`src/train_model.py`. The only exception is the failure drill in section 2, which is a dated record.
 
 ## 1. The problem card
 
@@ -15,7 +16,7 @@ Every number in this report comes from `src/build_training.py`, `src/validate_tr
 | Cost of errors | Not symmetric. Under-forecasting is worse: the shortfall has to be met by expensive fast-start plants or imports, and in the worst case by load shedding. Over-forecasting costs unused reserve, which is cheaper. We still report a symmetric metric (section 4) and state the bias separately. |
 | Baselines to beat | (1) **Level:** the training mean per region × weekday × month. (2) **Persistence:** the same weekday a week earlier (`lag7_mwh`). (3) **Domain:** EIA's own day-ahead forecast (`eia_df_mwh`), the forecast an operator actually has. |
 
-The target is not rare: every valid region-day is one prediction (8,443 rows, section 2). Neighbouring days are
+The target is not rare: every valid region-day is one prediction (8,690 rows, section 2). Neighbouring days are
 not independent, because demand moves in multi-day weather spells. That is why the uncertainty in section 9
 resamples whole blocks of days, not single rows.
 
@@ -30,9 +31,9 @@ Every value reaches SQL through a named placeholder (`:min_hours`, `:prediction_
 
 | | |
 |---|---|
-| Rows | 8,443: CISO 2,817, ERCO 2,817, NYIS 2,809 |
-| Target days | 2019-01-08 .. 2026-09-30 |
-| Valid region-days in the serving layer | 8,465 |
+| Rows | 8,690: CISO 2,900, ERCO 2,900, NYIS 2,890 |
+| Target days | 2019-01-08 .. 2026-12-22 |
+| Valid region-days in the serving layer | 8,712 |
 | Dropped | 22. Twenty are the first days of the data (1–7 Jan 2019, no D−7 yet; NYIS 3 Jan was not a valid day). Two are NYIS days (2026-02-11, 2026-02-16) whose D−2 or D−7 had fewer than 20 trusted hours. |
 
 The row counts and the dropped days are printed by `python src/build_training.py` on every run.
@@ -54,7 +55,8 @@ Every lagged feature stores the day it came from (`lag2_day`, `lag7_day`, `weath
 | One row per unit | no duplicate (region, target day) |
 
 **Failure drill.** We broke the step on purpose: a copy of `build_training.py` took "yesterday" (D−1) instead of
-D−2 for the demand lag, the most natural leak in a day-ahead problem. The broken step itself did not notice:
+D−2 for the demand lag, the most natural leak in a day-ahead problem. The drill was recorded on 12 December 2026, when the table ended on
+2026-09-30 and had 8,443 rows. The broken step itself did not notice:
 
 ```
 training_day: 8443 rows, 2019-01-08 .. 2026-09-30 (8465 valid region-days, 22 without complete D-2 / D-7 / weather)
@@ -74,18 +76,35 @@ After restoring the step, all 7 checks passed (exit 0) and the drill copy was de
 
 ## 3. Leakage audit
 
+The model uses nine features: `weekday`, `month`, `lag7_ratio`, `heat_lag2`, `cool_lag2`, `cool_max_lag2`, `temp_mean_lag2`,
+`is_holiday`, `is_working_day`. The first table covers them and the stored columns they are built from; the second covers every
+statistic, threshold and baseline.
+
 | Feature | Comes from (table, column) | Becomes known at | Known by the prediction time (D−1 10:00)? | Fitted on |
 |---|---|---|---|---|
-| `lag2_mwh` | `fact_region_hour.demand_mwh`, day D−2 | end of D−2, plus EIA's publication delay | **Almost.** D−2 ended 10 h before the prediction. The newest D hour was at most 1.7 h old at retrieval, so D−2 has arrived by then. But EIA revised 20 D values after they first appeared, the oldest 12.6 h after the hour (`docs/pipeline.md`, delay table), and the table uses the value as it is now, after revision, not the value that existed at D−1 10:00. The last hours of D−2 can still change after the prediction. | not fitted (mean of one day's hours) |
-| `lag7_mwh` | `fact_region_hour.demand_mwh`, day D−7 | end of D−7 | Yes, 6 days before the prediction | not fitted |
-| `temp_mean_lag2`, `temp_max_lag2` | `fact_region_hour.temperature_c`, day D−2 | end of D−2, then Open-Meteo's archive delay | **Almost.** At D−1 10:00 the D−2 weather exists, but it is provisional: the reanalysis (ERA5) lags about 6 days, and only values older than 8 days never changed between retrievals (`docs/pipeline.md`). The table holds the final value, not the provisional one an operator would have seen. For a daily mean the difference is small, but we did not measure it. | not fitted |
-| `weekday`, `month`, `season` | `dim_date`, day D | known in advance | Yes | not fitted (calendar rule) |
-| `is_holiday`, `is_working_day` | `dim_date` (US federal holiday calendar), day D | known in advance | Yes | not fitted (fixed calendar) |
-| `region` | `dim_region.respondent` | fixed | Yes | encoder: training rows (inside the Pipeline) |
+| `lag2_mwh` (input of `lag7_ratio`; the forecast is written relative to it) | `fact_region_hour.demand_mwh`, day D−2 | end of D−2, plus EIA's publication delay | **Almost.** D−2 ended 10 h before the prediction. The newest D hour was at most 1.7 h old at retrieval, so D−2 has arrived by then. But EIA revised 20 D values after they first appeared, the oldest 12.6 h after the hour (`docs/pipeline.md`, delay table), and the table uses the value as it is now, after revision, not the value that existed at D−1 10:00. The last hours of D−2 can still change after the prediction. | not fitted (mean of one day's hours) |
+| `lag7_mwh` (input of `lag7_ratio`; persistence baseline) | `fact_region_hour.demand_mwh`, day D−7 | end of D−7 | Yes, 6 days before the prediction | not fitted |
+| **`lag7_ratio`** = log(`lag7_mwh` / `lag2_mwh`) | `training_day.lag7_mwh`, `training_day.lag2_mwh` | when `lag2_mwh` is known | **Almost**, for the same reason as `lag2_mwh` | not fitted (row-wise arithmetic) |
+| **`temp_mean_lag2`**, `temp_max_lag2` (the second only as input of `cool_max_lag2` and of the guard) | `fact_region_hour.temperature_c`, day D−2 | end of D−2, then Open-Meteo's archive delay | **Almost.** At D−1 10:00 the D−2 weather exists, but it is provisional: the reanalysis (ERA5) lags about 6 days, and only values older than 8 days never changed between retrievals (`docs/pipeline.md`). The table holds the final value, not the provisional one an operator would have seen. For a daily mean the difference is small, but we did not measure it. | not fitted |
+| **`heat_lag2`** = max(0, 18 − `temp_mean_lag2`), **`cool_lag2`** = max(0, `temp_mean_lag2` − 18), **`cool_max_lag2`** = max(0, `temp_max_lag2` − 18) | `training_day.temp_mean_lag2`, `training_day.temp_max_lag2` | when the D−2 weather is known | **Almost**, for the same reason as `temp_mean_lag2` | not fitted (row-wise arithmetic with a fixed 18 °C, see below) |
+| **`weekday`**, **`month`** (`season` is stored, not used by the model) | `dim_date`, day D | known in advance | Yes | not fitted (calendar rule); the one-hot encoder: training rows (inside the Pipeline) |
+| **`is_holiday`**, **`is_working_day`** | `dim_date` (US federal holiday calendar), day D | known in advance | Yes | not fitted (fixed calendar) |
+| `region` | `dim_region.respondent` | fixed | Yes | not a feature: one Pipeline per region |
 | `eia_df_mwh` (baseline, not a feature) | `fact_region_hour.forecast_mwh`, day D | EIA labels it a day-ahead forecast, issued before D | **Almost.** We take EIA's label on trust: our pipeline only sees a DF hour once the API returns it (the newest DF hour was at most 7.4 h old at retrieval), so we cannot verify when it was issued. | not fitted |
-| Coverage rule (≥ 20 hours) | `build_training.py` `MIN_HOURS` | fixed in M4, before any model | Yes | not fitted; a rule from M4, not tuned on the test set |
-| Level baseline (mean per region × weekday × month) | `training_day.target_mwh` | — | Yes, if fitted on training rows | **training rows only** (`train_model.py`) |
-| Scaler / encoder / imputer | — | — | Yes, if fitted on training rows | **training rows only** (inside the Pipeline) |
+
+**Statistics, thresholds and baselines:**
+
+| Statistic | Used for | Uses only what was known? | Fitted on |
+|---|---|---|---|
+| Scaler (mean and standard deviation of the seven numeric features) and one-hot encoder | model inputs | Yes | **training rows only** (inside the Pipeline; in the development folds, only the days before the fold) |
+| Imputer | — | — | none: `training_day` has no NULL (`NOT NULL` columns), incomplete days are dropped (section 2) |
+| Ridge coefficients and the penalty α | model | Yes | **training rows only**; α on the development folds inside them (section 5) |
+| 18 °C split | `heat_lag2`, `cool_lag2`, `cool_max_lag2` | Yes | not fitted: the usual comfort temperature, taken over from M4. M4 did look at the whole data, including days now in the test set, but the value was not tuned on any rows |
+| Coverage rule (≥ 20 hours) | target and lags | Yes | not fitted: a fixed rule from M4, not tuned on the test set |
+| Guard range (minimum and maximum of `lag7_ratio`, `temp_mean_lag2`, `temp_max_lag2`) | fallback to the level baseline | Yes | **training rows only** |
+| Level baseline (mean per region × weekday × month) | baseline, and the guard's fallback | Yes | **training rows only** |
+| EIA's constant offset (median of actual / EIA per region) | baseline | Yes | **training rows only** |
+| EIA's recent offset (median of actual / EIA over the 28 days ending D−2) | baseline | **Almost**, for the same reason as `lag2_mwh` | not fitted: a rolling value. For a test day it uses the days before it up to D−2, as an operator could, never D−1, D or later. The 28 and 20 days are fixed, not tuned on the test set |
 
 **Features removed, and why:**
 
@@ -98,7 +117,7 @@ After restoring the step, all 7 checks passed (exit 0) and the drill copy was de
 ## 4. Baselines and evaluation design
 
 All numbers in sections 4–6 come from the model card [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json),
-written by `src/train_model.py` in pipeline run `0a4fe567`.
+written by `src/train_model.py` in pipeline run `cf40211f`.
 
 **Baselines.** Named in the problem card before any model was fitted, and every one fitted on training rows only:
 
@@ -188,7 +207,7 @@ Training errors are the mean of the three regions' MAPE on their training rows; 
 ## 7. The ceiling
 **Question.** How low can the error go with the data we store, and what is the missing information worth?
 
-**Method** (`python src/ceiling.py`). We train the same model four times and each time give it more information. Rungs B, C
+**Method** (`src/ceiling.py`; `train_model.py` runs it and writes the numbers into the card, field `ceiling`). We train the same model four times and each time give it more information. Rungs B, C
 and D are leaks on purpose: they measure a ceiling and are never candidate models. Three 12-month blocks are scored
 (2022-10-01 to 2025-09-30, about 1,090 days per region), each by a model trained only on earlier days. The final test set
 is not read. The error is the MAPE of the daily mean demand, and every row is scored on the same days.
@@ -214,7 +233,8 @@ picture does not depend on the model family.
   does not get below EIA. We do not expect any model on these features to beat EIA in these two regions.
 - **CISO: the published forecast can be beaten, but only because it drifts.** Row A is below EIA (3.43 % against 4.24 %).
   But EIA's CISO forecast has become more and more too low: on average 0.52 % in the first half of 2021, 4.95 % in the
-  first half of 2024 and 6.45 % in the first half of 2025, when it was too low on every single day. Multiplying it by its
+  first half of 2024 and 6.45 % in the
+  first half of 2025. Multiplying it by its
   recent offset, which needs no weather and no model, gives 1.70 %, better than row A and even than row D. We do not know
   why the forecast drifts.
 - **The fair opponent is EIA with its recent offset removed.** It uses only days known at the prediction time, and it is
@@ -240,8 +260,7 @@ in CISO (ERCO 2.45 % and 1.78 %, NYIS 2.63 % and 2.40 %). The model must be comp
 ## 8. Results
 
 Final test set: 2025-10-01 … 2026-12-22, 1,325 region-days (CISO 445, ERCO 442, NYIS 438). Every forecast is scored on
-the same days with the same metric. Source: the model card, pipeline run `0a4fe567`. (Sections 1–2 describe the training
-table as it stood when they were written, 8,443 rows; in this run it had 8,690: 7,365 training and 1,325 test rows.)
+the same days with the same metric. Source: the model card, pipeline run `cf40211f`.
 
 | Forecast | All regions, MAPE % | CISO | ERCO | NYIS | Bias, all regions (%) |
 |---|---|---|---|---|---|
@@ -302,7 +321,7 @@ Card: [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json) · model:
 
 | Field | Value |
 |---|---|
-| `built_from_run_id` | `0a4fe567` (the same id is in `data/pipeline_log.db`, table `pipeline_run`) |
+| `built_from_run_id` | `cf40211f` (the same id is in `data/pipeline_log.db`, table `pipeline_run`) |
 | `target` | mean hourly trusted demand of local day D, MWh |
 | `unit` | one region × one local calendar day |
 | `prediction_time` | D−1 at 10:00 local; horizon: the whole of day D |
@@ -311,6 +330,7 @@ Card: [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json) · model:
 | `settings` | α: CISO 10, ERCO 100, NYIS 10, chosen on three rolling 12-month folds inside the training days |
 | `metrics` | MAPE 4.230 % (model with guard), 1.634 % (best baseline) |
 | `uncertainty` | +2.60 points [+2.26, +2.95] against the best baseline |
+| `ceiling` | row A (what is known at D−1 10:00): CISO 3.43 %, ERCO 4.93 %, NYIS 4.78 % (section 7) |
 | `guard` | 5 of 1,325 test rows fell back to the level baseline |
 
 **Intended use.** A measured answer to the project question, and a reference for later models. **Not intended** as a

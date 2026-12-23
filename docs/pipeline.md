@@ -11,8 +11,13 @@ flowchart LR
     B[Open-Meteo API] --> I
     I -->|data/raw/| L[load.py]
     L -->|M2 tables| C[clean.py]
-    C -->|cleaned layer| V[validate.py]
-    R[run_pipeline.py] -.runs in order.-> I & L & C & V
+    C -->|cleaned layer| S[build_serving.py]
+    S -->|serving layer| T[build_training.py]
+    T -->|training_day| VT[validate_training.py]
+    VT --> V[validate.py]
+    V --> TM[train_model.py]
+    TM -->|model + card| MD[(models/)]
+    R[run_pipeline.py] -.runs in order.-> I & L & C & S & T & VT & V & TM
     R -.one row per step.-> G[(data/pipeline_log.db)]
     M[monitor.py] -.reads.-> G
 ```
@@ -22,9 +27,13 @@ flowchart LR
 | `ingest.py --run-time T` | EIA and Open-Meteo APIs; newest landed files (to find where to start) | new JSON files in `data/raw/eia/`, `data/raw/open_meteo/` | the APIs (both keep their full history, §2) |
 | `load.py` | every file in `data/raw/` | M2 tables (`region`, `series_type`, `location`, `demand`, `weather`, `quarantine`) in `data/grid.db` | `data/raw/` alone |
 | `clean.py` | M2 tables, `data/mappings/*.csv` | cleaned layer (`demand_clean`, `weather_clean`, mapping tables, views) | M2 tables |
-| `validate.py --run-time T` | cleaned layer, M2 tables | PASS / WARN / STOP report; exit 1 on any STOP | — (reads only; volume history in `pipeline_log.db`) |
+| `build_serving.py` (M6) | cleaned layer | serving layer (`fact_region_hour`, `fact_region_day`, `dim_date`, `dim_region`) | cleaned layer |
+| `build_training.py` (M7) | serving layer | `training_day`, one row per region and target day | serving layer |
+| `validate_training.py` (M7) | `training_day`, serving layer | STOP checks on the training table; exit 1 on any failure | — (reads only) |
+| `validate.py --run-time T` | cleaned layer, serving layer, M2 tables | PASS / WARN / STOP report; exit 1 on any STOP | — (reads only; volume history in `pipeline_log.db`) |
+| `train_model.py` (M7) | `training_day`, serving layer (read-only); the run id from the runner | `models/ridge_day_ahead.joblib`, `models/ridge_day_ahead.json` | `training_day` and the serving layer |
 
-`run_pipeline.py` runs the four steps as separate processes and stops at the first failure. `monitor.py` runs on its
+`run_pipeline.py` runs the eight steps as separate processes and stops at the first failure. `monitor.py` runs on its
 own schedule and reads the run log and the database read-only. Only `load.py` may create `data/grid.db`; every other
 step refuses a missing file (`connect(create=False)` in `src/db.py`).
 
@@ -40,6 +49,7 @@ step refuses a missing file (`connect(create=False)` in `src/db.py`).
 | Version rule | retrieved_at | Neither source has a version stamp, so the file's UTC retrieval time is used. Guarded upsert `WHERE excluded.retrieved_at > <table>.retrieved_at` (weather and location: `src/load_weather.py`). Shown in the "old file re-loaded" drill. |
 | Cleaning | full rebuild | Flags are always computed on the whole history, so batch boundaries cannot change them. Consequence: old flags can change as history grows — after adding 1 Oct–26 Nov weather, CISO's `unusual_high` temperature hours went from 64 to 76 because the median and MAD moved. |
 | The clock | `--run-time`, default now (UTC) | `run_pipeline.py` reads the clock once and passes it to `ingest.py` (where to stop) and `validate.py` (freshness). `datetime.now()` appears elsewhere only in log timestamps and in `monitor.py`, which watches from outside. A past run time replays a run: `python src/run_pipeline.py --run-time 2026-11-20T08:10Z`. |
+| Training the model (M7) | `train_model.py` runs on **every** pipeline run, as the last step | The card must describe the data it stands next to: it carries the id of the run that built the training table, and new days join the end of the test window. The step takes well under a minute and has no randomness, so the same data gives the same card. The price is waste: `training_day` gains one day per region per day, while the pipeline runs hourly. The training window is fixed (up to 2025-09-30), so a new run re-evaluates the model on more days; it does not learn from them. If the step became slow, we would move it to one run a day. Because the model does not learn from new days on its own, the end of the training window has to be moved forward by hand, for example once a year, together with a new test set. |
 
 ### How late our data arrives
 
