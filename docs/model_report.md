@@ -98,7 +98,7 @@ After restoring the step, all 7 checks passed (exit 0) and the drill copy was de
 ## 4. Baselines and evaluation design
 
 All numbers in sections 4–6 come from the model card [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json),
-written by `src/train_model.py` in pipeline run `e37d9437`.
+written by `src/train_model.py` in pipeline run `0a4fe567`.
 
 **Baselines.** Named in the problem card before any model was fitted, and every one fitted on training rows only:
 
@@ -180,7 +180,7 @@ Training errors are the mean of the three regions' MAPE on their training rows; 
 - **Not a few rows.** Refitting without the 1 % of training rows with the largest residuals leaves the coefficients
   almost unchanged (NYIS `cool_lag2` −0.0501 → −0.0502, ERCO `heat_lag2` −0.0349 → −0.0336; the largest relative change
   is CISO `cool_lag2`, −0.0142 → −0.0117). A robust loss would not change the answer.
-- **Too little information.** The test errors per region (CISO 3.486 %, ERCO 4.152 %, NYIS 5.066 %) sit where the
+- **Too little information.** The test errors per region (CISO 3.485 %, ERCO 4.152 %, NYIS 5.065 %) sit where the
   ceiling put a model that knows only what is known at D−1 10:00 (section 7, row A). Nothing in the features tells the
   model what D's weather will be, which is what moves daily demand. The remedy is not a better model but more data: a
   weather forecast for D, or demand of D−1 (section 11).
@@ -238,13 +238,104 @@ errors inside a day partly cancel. On the days scored here EIA's error is 6.61 %
 in CISO (ERCO 2.45 % and 1.78 %, NYIS 2.63 % and 2.40 %). The model must be compared with the daily number.
 
 ## 8. Results
-<Tuba: one table, every model and baseline, the same metric, the final test set>
+
+Final test set: 2025-10-01 … 2026-12-22, 1,325 region-days (CISO 445, ERCO 442, NYIS 438). Every forecast is scored on
+the same days with the same metric. Source: the model card, pipeline run `0a4fe567`. (Sections 1–2 describe the training
+table as it stood when they were written, 8,443 rows; in this run it had 8,690: 7,365 training and 1,325 test rows.)
+
+| Forecast | All regions, MAPE % | CISO | ERCO | NYIS | Bias, all regions (%) |
+|---|---|---|---|---|---|
+| **Ridge (with guard): our model** | **4.230** | 3.485 | 4.152 | 5.065 | −0.211 |
+| Ridge (no guard) | 4.215 | 3.490 | 4.152 | 5.014 | −0.162 |
+| Level | 9.983 | 6.566 | 16.551 | 6.826 | −6.963 |
+| Persistence (D−7) | 6.820 | 6.214 | 6.725 | 7.532 | +0.527 |
+| EIA day-ahead (published) | 4.135 | 8.672 | 1.365 | 2.322 | −3.403 |
+| EIA, constant offset removed | 3.324 | 7.187 | 1.328 | 1.412 | −2.244 |
+| **EIA, recent offset removed: best baseline** | **1.634** | 2.182 | 1.311 | 1.403 | +0.019 |
+
+**Answer to the project question: no.** With the data we store, weather and calendar features do not give a better
+day-ahead forecast than EIA's.
+
+- **Against the best baseline the model loses in every region.** EIA's forecast with its recent offset removed has an error
+  of 1.63 %, ours 4.23 %.
+- **Against the published forecast it wins only in CISO** (3.49 % against 8.67 %). That is the drift described in section 7:
+  removing the recent offset, with no weather and no model, already gives 2.18 %. The win does not show that weather helps.
+  The pooled figures of the two forecasts (4.23 % and 4.14 %) look equal only because CISO hides ERCO and NYIS, where EIA is
+  clearly better.
+- **The model did learn something.** It beats both simple baselines in every region. The level baseline is worst in ERCO
+  (16.55 %): it is an average over the training years and cannot follow a change in the level of demand.
+- **Against the ceiling (section 7, row A).** CISO (3.49 % against 3.43 %) and NYIS (5.07 % against 4.78 %) are close to it.
+  ERCO is lower (4.15 % against 4.93 %), so we checked for a leak. The STOP checks passed in this run, and the forecasts
+  that do not use our model improved in ERCO too: persistence from 7.83 % to 6.73 %, EIA from 1.78 % to 1.37 %. This points
+  to an easier test period, not to a leak.
+- **Bias.** The model under-forecasts by 0.21 % on average, so it does not lean strongly to the expensive side (section 1).
+- **Guard.** It made the pooled error slightly worse (4.230 % against 4.215 %). We still report the guarded model as our
+  result: dropping the guard now would be a choice made on the test set.
 
 ## 9. Uncertainty
-<Tuba: paired interval of the difference, best model vs best baseline, resampling blocks of days>
+
+| Paired difference in MAPE, final test set | Difference (points) | 95 % interval |
+|---|---|---|
+| Model − best baseline (EIA, recent offset removed) | **+2.60** | [+2.26, +2.95] |
+| Model − level baseline | **−5.75** | [−6.65, −4.88] |
+
+**Reading.** Neither interval contains zero. The model is worse than the best baseline by about 2.3 to 3.0 points, and better
+than the level baseline by about 4.9 to 6.7 points. Neither result is likely to come from a lucky choice of days.
+
+**Method.** A paired bootstrap: both forecasts are scored on the same days, and we resample the difference 10,000 times
+(seed 10). The unit that is resampled is a whole region-week (195 of them), not a single day, because demand moves in
+multi-day weather spells and neighbouring days are not independent. Resampling single days would make the interval too narrow.
+
+**Choice of the best baseline.** It is the baseline with the lowest test error. That choice can only favour the baseline, not
+our model, and the same baseline was also the best on the training rows (section 6) and in the ceiling study (section 7).
+
+**Limits.** The three regions of the same week are treated as independent, although one weather system can reach more than
+one region. The interval covers which weeks fell into the test set. It does not cover refitting the model or a future change
+in EIA's forecast. The card has no interval for the model against the *published* EIA forecast, so we do not call the pooled
+gap of 0.1 points a win for either side.
 
 ## 10. The model card
-<Tuba: link to models/<name>.json and its most important fields>
+
+Card: [`models/ridge_day_ahead.json`](../models/ridge_day_ahead.json) · model:
+[`models/ridge_day_ahead.joblib`](../models/ridge_day_ahead.joblib) (one scikit-learn Pipeline per region). Both are written by
+`src/train_model.py`, the last step of `run_pipeline.py`, on every run.
+
+| Field | Value |
+|---|---|
+| `built_from_run_id` | `0a4fe567` (the same id is in `data/pipeline_log.db`, table `pipeline_run`) |
+| `target` | mean hourly trusted demand of local day D, MWh |
+| `unit` | one region × one local calendar day |
+| `prediction_time` | D−1 at 10:00 local; horizon: the whole of day D |
+| `training_window` | 2019-01-08 … 2025-09-30 (7,365 rows) |
+| `test_window` | 2025-10-01 … 2026-12-22 (1,325 rows) |
+| `settings` | α: CISO 10, ERCO 100, NYIS 10, chosen on three rolling 12-month folds inside the training days |
+| `metrics` | MAPE 4.230 % (model with guard), 1.634 % (best baseline) |
+| `uncertainty` | +2.60 points [+2.26, +2.95] against the best baseline |
+| `guard` | 5 of 1,325 test rows fell back to the level baseline |
+
+**Intended use.** A measured answer to the project question, and a reference for later models. **Not intended** as a
+replacement for EIA's forecast in planning.
+
+**Known limits** (from the card). No weather forecast: the model knows the weather only up to D−2 and cannot see a heat wave
+or a cold snap coming. The lags use EIA's values as revised, not as first published. One weather point stands for a whole region.
+
+**Reproduce.** `python src/run_pipeline.py --skip-ingest` on the submitted raw data. Ridge has no randomness and the bootstrap
+seed is fixed, so the same data gives the same numbers; only the run id changes.
 
 ## 11. What would change the answer
-<Tuba: which data, question or size would make a better model possible, and what we would do first>
+
+1. **A different question (what we would do first).** Even with yesterday's demand and a perfect weather forecast, our data
+   stays behind EIA with its recent offset removed (section 7, row D: CISO 1.98 % against 1.70 %, ERCO 2.61 % against 1.74 %,
+   NYIS 2.47 % against 1.34 %). So we would stop competing with EIA and correct it: keep EIA's forecast, remove its recent
+   offset, and ask whether weather explains the error that is left. This needs no new source to start, and it is closer to
+   what an operator would use.
+2. **A weather forecast for D, as issued before D−1 10:00.** This is the information the model misses most directly. A perfect
+   one would lower the error by 1.7 points in ERCO, 1.6 in NYIS and 0.5 in CISO (row C); a real one would give less. We store
+   only observed weather, so we would have to collect archived forecasts together with their issue time.
+3. **Demand of D−1.** It would lower the error by 1.9 points in ERCO, 1.6 in NYIS and 1.2 in CISO (row B). At 10:00 that day is
+   still running, so it needs a later prediction time, or a feature built only from the hours that have already arrived.
+4. **More weather points per region.** One city stands for a whole region. We expect this to matter most in CISO, where one
+   coastal city captures the response to heat only partly (M4). We did not measure it.
+
+**What would not change it:** more years of the same columns, or a more complex model. The training error is not below the
+test error, the penalty barely matters (section 6), and boosted trees were no better on the same features (section 7).
