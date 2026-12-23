@@ -190,9 +190,33 @@ no fact without its dimension row, MAPE from the daily sums equals the core). `p
 plans and timings on a copy of the database. Design, history decisions, measurements and drills:
 **[docs/design.md](docs/design.md)**.
 
+## Model (M7)
+
+**Question:** can weather and calendar features forecast a region's next-day demand better than EIA's own day-ahead forecast?
+**Answer: not with the data we store.** Final test set 2025-10-01 … 2026-12-22 (1,325 region-days), MAPE of the daily mean demand:
+
+| Forecast | All regions | CISO | ERCO | NYIS |
+|---|---|---|---|---|
+| Our model (ridge, with guard) | 4.23 % | 3.49 % | 4.15 % | 5.07 % |
+| Level (training mean per weekday × month) | 9.98 % | 6.57 % | 16.55 % | 6.83 % |
+| Persistence (same weekday, a week earlier) | 6.82 % | 6.21 % | 6.73 % | 7.53 % |
+| EIA day-ahead (published) | 4.14 % | 8.67 % | 1.37 % | 2.32 % |
+| EIA, recent offset removed (best baseline) | 1.63 % | 2.18 % | 1.31 % | 1.40 % |
+
+The model is 2.60 points worse than the best baseline (95 % interval 2.26 to 2.95). It beats both simple baselines in every
+region, and EIA's published forecast only in CISO, where that forecast has drifted too low. The missing information is
+tomorrow's weather: we store observed weather, not forecasts.
+
+`run_pipeline.py` now also runs `src/build_training.py` (the training table), `src/validate_training.py` (STOP checks against
+leakage) and, as the last step, `src/train_model.py`, which writes the model and its card with the id of the run that built
+them. `python src/run_pipeline.py --skip-ingest` rebuilds both from the landed raw data.
+
+Report: **[docs/model_report.md](docs/model_report.md)** · card: [models/ridge_day_ahead.json](models/ridge_day_ahead.json) ·
+ceiling estimate: `python src/ceiling.py`.
+
 ## Status
 
-M6 — serving layer built every run; pipeline scheduled since 2026-11-28
+M7 — training table, model and model card built every run; pipeline scheduled since 2026-11-28
 
 ## Team
 
