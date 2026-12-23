@@ -1,4 +1,4 @@
-"""Run the whole pipeline once: ingest -> load -> clean -> build_serving -> validate (M5, M6).
+"""Run the whole pipeline once: ingest -> load -> clean -> build_serving -> build_training -> validate -> train_model.
 
 Each step runs as its own process. The runner stops at the first step that fails and
 exits with that step's code, so a scheduler (Task Scheduler / cron) sees the failure.
@@ -38,6 +38,7 @@ STEPS = [
     ("src/build_training.py", 1800, False),   # M7: training table, after the serving layer
     ("src/validate_training.py", 600, False), # M7: STOP checks on the training table
     ("src/validate.py", 600, True),
+    ("src/train_model.py", 1800, False),      # M7: baselines, tuning, one test, model + card (needs PIPELINE_RUN_ID)
 ]
 # Drill hook, off by default: PIPELINE_TIMEOUT_SECONDS=5 gives every step a 5-second timeout,
 # so the "step that hangs" drill needs no code change (docs/pipeline.md, Drills).
@@ -96,7 +97,7 @@ def last_line(text: str) -> str:
     return lines[-1][:DETAIL_MAX] if lines else ""
 
 
-def run_step(script, timeout, takes_run_time, run_time):
+def run_step(script, timeout, takes_run_time, run_time, run_id):
     """Run one step as a separate process. Returns (exit_code, detail)."""
     if TIMEOUT_OVERRIDE:
         timeout = int(TIMEOUT_OVERRIDE)
@@ -104,8 +105,10 @@ def run_step(script, timeout, takes_run_time, run_time):
     if takes_run_time:
         cmd += ["--run-time", run_time]
     try:
+        # Every step sees this run's id (M7: train_model.py writes it into the model card as built_from_run_id).
+        env = {**os.environ, "PIPELINE_RUN_ID": run_id}
         result = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True,
-                                encoding="utf-8", errors="replace", timeout=timeout)
+                                encoding="utf-8", errors="replace", timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
         out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
         print(out, end="")
@@ -157,7 +160,7 @@ def main() -> int:
         for script, timeout, takes_run_time in steps:
             print(f"\n=== {script} ===", flush=True)
             started = wall_clock()
-            code, detail = run_step(script, timeout, takes_run_time, run_time)
+            code, detail = run_step(script, timeout, takes_run_time, run_time, run_id)
             log_step(run_id, run_time, script, started, wall_clock(), code, detail)
             if code != 0:
                 print(f"\nPIPELINE FAILED at {script} with exit code {code} (run {run_id}); later steps not run.")
